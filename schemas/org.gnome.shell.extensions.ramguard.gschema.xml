@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="ramguard@obs1d1an.tech">
+  <enum id="org.gnome.shell.extensions.ramguard.panel-text">
+    <value nick="percent" value="0"/>
+    <value nick="used" value="1"/>
+    <value nick="available" value="2"/>
+    <value nick="none" value="3"/>
+  </enum>
+
+  <enum id="org.gnome.shell.extensions.ramguard.guard-action">
+    <value nick="notify" value="0"/>
+    <value nick="terminate" value="1"/>
+  </enum>
+
+  <schema id="org.gnome.shell.extensions.ramguard" path="/org/gnome/shell/extensions/ramguard/">
+    <key name="refresh-interval" type="i">
+      <default>2</default>
+      <range min="1" max="15"/>
+      <summary>Refresh interval</summary>
+      <description>How often memory statistics are re-read, in seconds.</description>
+    </key>
+
+    <key name="panel-text" enum="org.gnome.shell.extensions.ramguard.panel-text">
+      <default>'percent'</default>
+      <summary>Panel text</summary>
+      <description>Which number is shown next to the meter in the top bar.</description>
+    </key>
+
+    <key name="show-meter" type="b">
+      <default>true</default>
+      <summary>Show the meter</summary>
+      <description>Draw the fill bar underneath the panel text.</description>
+    </key>
+
+    <key name="guard-enabled" type="b">
+      <default>true</default>
+      <summary>Memory guard</summary>
+      <description>Watch for low memory and act before the desktop stalls.</description>
+    </key>
+
+    <key name="warn-threshold" type="i">
+      <default>80</default>
+      <range min="50" max="99"/>
+      <summary>Warning threshold</summary>
+      <description>Used memory percentage that raises a warning.</description>
+    </key>
+
+    <key name="critical-threshold" type="i">
+      <default>92</default>
+      <range min="60" max="100"/>
+      <summary>Critical threshold</summary>
+      <description>Used memory percentage that triggers the guard action.</description>
+    </key>
+
+    <key name="stall-threshold" type="i">
+      <default>15</default>
+      <range min="1" max="100"/>
+      <summary>Stall threshold</summary>
+      <description>Percentage of the last ten seconds spent fully stalled on memory that triggers the guard action, regardless of how much memory is free.</description>
+    </key>
+
+    <key name="guard-action" enum="org.gnome.shell.extensions.ramguard.guard-action">
+      <default>'notify'</default>
+      <summary>Guard action</summary>
+      <description>What the guard does when memory becomes critical: notify with a one-click quit button, or terminate the largest unprotected process on its own.</description>
+    </key>
+
+    <key name="protected-processes" type="as">
+      <default>['gnome-shell','gnome-session','gdm','systemd','Xwayland','pipewire','wireplumber','dbus-broker','gsd-']</default>
+      <summary>Protected processes</summary>
+      <description>Process names the guard never terminates. A trailing dash matches any process starting with that prefix.</description>
+    </key>
+  </schema>
+</schemalist>

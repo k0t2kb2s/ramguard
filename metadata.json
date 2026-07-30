@@ -1,0 +1,9 @@
+{
+  "uuid": "ramguard@obs1d1an.tech",
+  "name": "RAM Guard",
+  "description": "Live memory meter in the top bar, with a breakdown of what is holding RAM and a guard that warns — or steps in — before the desktop starts thrashing.",
+  "shell-version": ["48", "49", "50"],
+  "settings-schema": "org.gnome.shell.extensions.ramguard",
+  "gettext-domain": "ramguard@obs1d1an.tech",
+  "version": 1
+}

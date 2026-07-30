@@ -1,0 +1,176 @@
+/* Neutral by default: everything inherits the shell's own foreground colour
+ * and only the meter carries the system accent. Warning and critical states
+ * change colour *and* shape, so the state never depends on colour alone. */
+
+.ramguard-panel {
+  spacing: 3px;
+  padding: 0 4px;
+}
+
+.ramguard-panel-label {
+  font-size: 0.85em;
+  min-width: 34px;
+}
+
+.ramguard-panel-meter {
+  width: 34px;
+  height: 2px;
+  border-radius: 2px;
+  background-color: rgba(127, 127, 127, 0.35);
+}
+
+.ramguard-panel-meter-wide {
+  width: 46px;
+  height: 3px;
+}
+
+.ramguard-panel-meter-fill {
+  border-radius: 2px;
+  background-color: #3584e4;
+  background-color: -st-accent-color;
+}
+
+.ramguard-warn .ramguard-panel-label {
+  color: #e5a50a;
+}
+
+.ramguard-warn .ramguard-panel-meter-fill {
+  background-color: #e5a50a;
+}
+
+.ramguard-critical .ramguard-panel-label {
+  color: #e01b24;
+  font-weight: bold;
+}
+
+.ramguard-critical .ramguard-panel-meter {
+  height: 3px;
+}
+
+.ramguard-critical .ramguard-panel-meter-fill {
+  background-color: #e01b24;
+}
+
+/* Menu — summary block */
+
+.ramguard-summary {
+  min-width: 310px;
+  spacing: 11px;
+}
+
+.ramguard-headline {
+  spacing: 8px;
+}
+
+.ramguard-used {
+  font-size: 1.75em;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+}
+
+.ramguard-used-context {
+  font-size: 0.9em;
+  padding-top: 10px;
+}
+
+.ramguard-track {
+  height: 8px;
+  spacing: 3px;
+}
+
+.ramguard-segment {
+  border-radius: 99px;
+}
+
+.ramguard-segment-apps {
+  background-color: #3584e4;
+  background-color: -st-accent-color;
+}
+
+.ramguard-segment-cache {
+  background-color: rgba(127, 127, 127, 0.45);
+}
+
+.ramguard-segment-free {
+  background-color: rgba(127, 127, 127, 0.16);
+}
+
+.ramguard-legend {
+  spacing: 14px;
+}
+
+.ramguard-legend-entry {
+  spacing: 5px;
+}
+
+.ramguard-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+}
+
+.ramguard-dot-apps {
+  background-color: #3584e4;
+  background-color: -st-accent-color;
+}
+
+.ramguard-dot-cache {
+  background-color: rgba(127, 127, 127, 0.45);
+}
+
+.ramguard-dot-free {
+  background-color: rgba(127, 127, 127, 0.16);
+}
+
+.ramguard-legend-name,
+.ramguard-legend-value {
+  font-size: 0.85em;
+}
+
+/* Menu — facts, processes, controls */
+
+.ramguard-facts {
+  spacing: 5px;
+  padding-top: 2px;
+}
+
+.ramguard-fact-key,
+.ramguard-fact-value {
+  font-size: 0.9em;
+}
+
+.ramguard-process {
+  spacing: 10px;
+}
+
+.ramguard-process-count {
+  font-size: 0.8em;
+}
+
+.ramguard-quit {
+  border-radius: 6px;
+  padding: 2px 9px;
+}
+
+.ramguard-quit:hover,
+.ramguard-quit:focus {
+  background-color: rgba(127, 127, 127, 0.22);
+}
+
+.ramguard-quit-armed {
+  color: #e01b24;
+  background-color: rgba(224, 27, 36, 0.14);
+}
+
+.ramguard-quit-armed:hover,
+.ramguard-quit-armed:focus {
+  background-color: rgba(224, 27, 36, 0.26);
+}
+
+.ramguard-quit-label {
+  font-size: 0.85em;
+}
+
+.ramguard-hint {
+  font-size: 0.8em;
+}

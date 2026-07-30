@@ -1,0 +1,795 @@
+/* RAM Guard — live memory meter for the GNOME top bar, plus a guard that
+ * reacts to low memory before the desktop starts thrashing.
+ */
+
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import St from 'gi://St';
+
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const KIB = 1024;
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+const PAGE_SIZE = 4096;
+
+const TOP_PROCESS_ROWS = 5;
+
+/* Used if the stylesheet ever fails to give the panel meter a width. */
+const FALLBACK_METER_WIDTH = 34;
+
+/* Gap between the three segments of the menu meter, in logical pixels. */
+const SEGMENT_GAP = 3;
+
+/* A level has to survive this many consecutive ticks before the guard acts, so
+ * that a short allocation spike (a build starting, a big page loading) is not
+ * enough on its own. */
+const LEVEL_HOLD_TICKS = 2;
+
+/* Minimum gap between two guard actions, in microseconds. */
+const ACTION_COOLDOWN = 60 * 1000 * 1000;
+
+/* A primed "Confirm" button falls back to "Quit" if it is left alone. */
+const CONFIRM_TIMEOUT_MS = 4000;
+
+const Level = {NORMAL: 0, WARN: 1, CRITICAL: 2};
+
+function readFile(path) {
+    try {
+        const [ok, contents] = GLib.file_get_contents(path);
+        if (!ok)
+            return null;
+        return new TextDecoder().decode(contents);
+    } catch {
+        return null;
+    }
+}
+
+function formatSize(bytes, compact = false) {
+    if (bytes >= GIB) {
+        const gib = bytes / GIB;
+        const digits = gib >= 10 ? 1 : 2;
+        return compact ? `${gib.toFixed(1)}G` : `${gib.toFixed(digits)} GiB`;
+    }
+    const mib = Math.round(bytes / MIB);
+    return compact ? `${mib}M` : `${mib} MiB`;
+}
+
+/* /proc/meminfo, reduced to three slices that add up to the total:
+ *   apps  — memory the kernel cannot hand back without swapping or killing
+ *   cache — reclaimable page cache, free for the taking
+ *   free  — untouched
+ * MemAvailable is the kernel's own estimate, which makes it the honest basis
+ * for a "how close am I to trouble" number. */
+function readMemory() {
+    const raw = readFile('/proc/meminfo');
+    if (!raw)
+        return null;
+
+    const values = new Map();
+    for (const line of raw.split('\n')) {
+        const match = /^(\w+):\s+(\d+)/.exec(line);
+        if (match)
+            values.set(match[1], parseInt(match[2], 10) * KIB);
+    }
+
+    const total = values.get('MemTotal') ?? 0;
+    if (total === 0)
+        return null;
+
+    const free = values.get('MemFree') ?? 0;
+    const available = Math.min(values.get('MemAvailable') ?? free, total);
+    const swapTotal = values.get('SwapTotal') ?? 0;
+
+    return {
+        total,
+        available,
+        free,
+        apps: total - available,
+        cache: Math.max(available - free, 0),
+        swapTotal,
+        swapUsed: swapTotal - (values.get('SwapFree') ?? 0),
+    };
+}
+
+/* Percentage of the last ten seconds in which every task was stalled waiting
+ * for memory. This rises before free memory runs out and is what actually
+ * predicts a freeze. */
+function readStall() {
+    const raw = readFile('/proc/pressure/memory');
+    if (!raw)
+        return 0;
+    const match = /^full\s+avg10=([\d.]+)/m.exec(raw);
+    return match ? parseFloat(match[1]) : 0;
+}
+
+/* Compression ratio of the zram swap device, if there is one. */
+function readZramRatio() {
+    const raw = readFile('/sys/block/zram0/mm_stat');
+    if (!raw)
+        return 0;
+    const [original, compressed] = raw.trim().split(/\s+/).map(Number);
+    if (!compressed || !original)
+        return 0;
+    return original / compressed;
+}
+
+/* One line of /proc/<pid>/stat. The command name is parenthesised and may
+ * itself contain spaces and brackets, so everything is measured from the last
+ * closing bracket: after it, field 3 is at index 0. */
+function parseProcStat(raw) {
+    if (!raw)
+        return null;
+
+    const open = raw.indexOf('(');
+    const close = raw.lastIndexOf(')');
+    if (open < 0 || close < open)
+        return null;
+
+    const fields = raw.slice(close + 2).split(' ');
+    const rssPages = parseInt(fields[21], 10);
+    if (!Number.isFinite(rssPages))
+        return null;
+
+    return {
+        pid: parseInt(raw.slice(0, open), 10),
+        ppid: parseInt(fields[1], 10),
+        name: raw.slice(open + 1, close),
+        rss: rssPages * PAGE_SIZE,
+    };
+}
+
+/* Processes grouped by name, largest first. Browsers and editors spread
+ * themselves over dozens of helper processes, so a per-process list would
+ * never show who is actually holding the memory. */
+function readProcessGroups() {
+    let children;
+    try {
+        children = Gio.File.new_for_path('/proc').enumerate_children(
+            'standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    } catch {
+        return [];
+    }
+
+    const groups = new Map();
+    let info;
+    while ((info = children.next_file(null)) !== null) {
+        const dirName = info.get_name();
+        if (!/^\d+$/.test(dirName))
+            continue;
+
+        const process = parseProcStat(readFile(`/proc/${dirName}/stat`));
+        if (!process || process.rss === 0)
+            continue;
+
+        let group = groups.get(process.name);
+        if (!group) {
+            group = {name: process.name, rss: 0, count: 0, pids: new Set(), members: []};
+            groups.set(process.name, group);
+        }
+        group.rss += process.rss;
+        group.count += 1;
+        group.pids.add(process.pid);
+        group.members.push(process);
+    }
+    children.close(null);
+
+    for (const group of groups.values()) {
+        /* Terminating the ancestor lets the application shut its own helpers
+         * down cleanly; killing a random helper just makes it respawn. */
+        const roots = group.members.filter(member => !group.pids.has(member.ppid));
+        const candidates = roots.length > 0 ? roots : group.members;
+        group.rootPid = candidates.reduce((a, b) => (a.pid <= b.pid ? a : b)).pid;
+    }
+
+    return [...groups.values()].sort((a, b) => b.rss - a.rss);
+}
+
+const SECONDARY_OPACITY = 160;
+
+function makeLabel(text, styleClass, opacity = 255) {
+    const label = new St.Label({
+        text,
+        style_class: styleClass,
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+    label.opacity = opacity;
+    return label;
+}
+
+const RamGuardIndicator = GObject.registerClass(
+class RamGuardIndicator extends PanelMenu.Button {
+    _init(extension) {
+        super._init(0.0, 'RAM Guard');
+
+        this._extension = extension;
+        this._settings = extension.getSettings();
+        this._tickId = 0;
+        this._notificationSource = null;
+        this._processRows = [];
+        this._meterFractions = {apps: 0, cache: 0};
+        this._pendingLevel = Level.NORMAL;
+        this._levelStreak = 0;
+        this._actedLevel = Level.NORMAL;
+        this._lastActionTime = 0;
+        this._panelLevel = Level.NORMAL;
+
+        /* Widths already written to the actors. Setting a width queues a
+         * relayout even when the value has not changed, which is wasted work
+         * every tick and makes the panel complain about stage views. */
+        this._panelMeterWidth = 0;
+        this._appliedWidths = new Map();
+
+        this._buildPanelButton();
+        this._buildMenu();
+
+        this._settings.connectObject(
+            'changed::panel-text', () => this._applyPanelLayout(),
+            'changed::show-meter', () => this._applyPanelLayout(),
+            'changed::refresh-interval', () => this._startTicking(),
+            'changed::guard-enabled', () => {
+                this._resetGuardState();
+                this._guardSwitch.setToggleState(this._settings.get_boolean('guard-enabled'));
+            },
+            this);
+
+        /* Opening the menu takes a fresh sample, so it never shows the reading
+         * from up to a full interval ago. The guard is left out of it: the
+         * user looking at the numbers should not speed up its escalation. */
+        this.menu.connect('open-state-changed', (_menu, isOpen) => {
+            if (isOpen)
+                this._sample(false);
+            else
+                this._disarmAllRows();
+        });
+
+        this._applyPanelLayout();
+    }
+
+    /* Called once the button sits in the panel: resolving a theme node is only
+     * valid on the stage. */
+    start() {
+        this._tick();
+        this._startTicking();
+    }
+
+    /* Panel: the number carries the reading, the hairline underneath carries
+     * the same reading as length, so the state survives colour blindness and a
+     * quick glance alike. */
+    _buildPanelButton() {
+        this._panelBox = new St.BoxLayout({
+            style_class: 'ramguard-panel',
+            orientation: Clutter.Orientation.VERTICAL,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this._panelLabel = new St.Label({
+            text: '···',
+            style_class: 'ramguard-panel-label',
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+        this._panelLabel.clutter_text.set_x_align(Clutter.ActorAlign.CENTER);
+
+        this._panelMeter = new St.Widget({
+            style_class: 'ramguard-panel-meter',
+            layout_manager: new Clutter.BinLayout(),
+        });
+        this._panelMeter.connect('style-changed', () => {
+            this._panelMeterWidth = 0;
+        });
+
+        this._panelMeterFill = new St.Widget({
+            style_class: 'ramguard-panel-meter-fill',
+            x_align: Clutter.ActorAlign.START,
+            y_align: Clutter.ActorAlign.FILL,
+        });
+        this._panelMeter.add_child(this._panelMeterFill);
+
+        this._panelBox.add_child(this._panelLabel);
+        this._panelBox.add_child(this._panelMeter);
+        this.add_child(this._panelBox);
+    }
+
+    /* The meter's width comes from the stylesheet, so it can be read from the
+     * theme node instead of measuring an actor that may not be allocated yet. */
+    _panelMeterTrackWidth() {
+        if (this._panelMeterWidth === 0) {
+            const length = this._panelMeter.get_theme_node().get_length('width');
+            this._panelMeterWidth = length > 0 ? length : FALLBACK_METER_WIDTH;
+        }
+        return this._panelMeterWidth;
+    }
+
+    _setWidth(actor, key, width) {
+        if (this._appliedWidths.get(key) === width)
+            return;
+        this._appliedWidths.set(key, width);
+        actor.set_width(width);
+    }
+
+    _applyPanelLayout() {
+        const mode = this._settings.get_string('panel-text');
+        const showMeter = this._settings.get_boolean('show-meter');
+
+        this._panelLabel.visible = mode !== 'none';
+        this._panelMeter.visible = showMeter || mode === 'none';
+        this._panelMeter.style_class = mode === 'none'
+            ? 'ramguard-panel-meter ramguard-panel-meter-wide'
+            : 'ramguard-panel-meter';
+    }
+
+    _buildMenu() {
+        const summary = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const column = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            style_class: 'ramguard-summary',
+        });
+
+        const headline = new St.BoxLayout({style_class: 'ramguard-headline'});
+        this._usedLabel = makeLabel('—', 'ramguard-used');
+        this._totalLabel = makeLabel('', 'ramguard-used-context', SECONDARY_OPACITY);
+        headline.add_child(this._usedLabel);
+        headline.add_child(this._totalLabel);
+        column.add_child(headline);
+
+        /* Three capsules separated by a hairline gap rather than one divided
+         * bar: the gaps make the proportions readable at a glance, and each
+         * segment keeps its rounded ends whatever its size. */
+        this._meterTrack = new St.BoxLayout({style_class: 'ramguard-track', x_expand: true});
+        this._appsSegment = new St.Widget({style_class: 'ramguard-segment ramguard-segment-apps'});
+        this._cacheSegment = new St.Widget({style_class: 'ramguard-segment ramguard-segment-cache'});
+        this._freeSegment = new St.Widget({
+            style_class: 'ramguard-segment ramguard-segment-free',
+            x_expand: true,
+        });
+        this._meterTrack.add_child(this._appsSegment);
+        this._meterTrack.add_child(this._cacheSegment);
+        this._meterTrack.add_child(this._freeSegment);
+        this._meterTrack.connect('notify::width', () => this._layoutMeter());
+        column.add_child(this._meterTrack);
+
+        const legend = new St.BoxLayout({style_class: 'ramguard-legend'});
+        this._appsLegend = this._buildLegendEntry('Apps', 'ramguard-dot-apps', legend);
+        this._cacheLegend = this._buildLegendEntry('Cache', 'ramguard-dot-cache', legend);
+        this._freeLegend = this._buildLegendEntry('Free', 'ramguard-dot-free', legend);
+        column.add_child(legend);
+
+        /* One block of facts rather than three separate menu rows: menu-item
+         * padding would space them out like actions you can click. */
+        const facts = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            style_class: 'ramguard-facts',
+        });
+        this._availableValue = this._buildFactRow('Available', facts);
+        this._swapValue = this._buildFactRow('Swap', facts);
+        this._stallValue = this._buildFactRow('Stalled on memory', facts);
+        column.add_child(facts);
+
+        summary.add_child(column);
+        this.menu.addMenuItem(summary);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Holding the most'));
+
+        for (let i = 0; i < TOP_PROCESS_ROWS; i++)
+            this._processRows.push(this._buildProcessRow());
+
+        this._emptyRow = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._emptyRow.add_child(makeLabel('Reading process list…', 'ramguard-fact-key', SECONDARY_OPACITY));
+        this.menu.addMenuItem(this._emptyRow);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._guardSwitch = new PopupMenu.PopupSwitchMenuItem(
+            'Memory guard', this._settings.get_boolean('guard-enabled'));
+        this._guardSwitch.connect('toggled', (_item, state) =>
+            this._settings.set_boolean('guard-enabled', state));
+        this.menu.addMenuItem(this._guardSwitch);
+
+        const hintRow = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._guardHint = makeLabel('', 'ramguard-hint', SECONDARY_OPACITY);
+        this._guardHint.x_expand = true;
+        this._guardHint.clutter_text.line_wrap = true;
+        hintRow.add_child(this._guardHint);
+        this.menu.addMenuItem(hintRow);
+
+        const prefsItem = new PopupMenu.PopupMenuItem('Preferences');
+        prefsItem.connect('activate', () => this._extension.openPreferences());
+        this.menu.addMenuItem(prefsItem);
+    }
+
+    _buildLegendEntry(name, dotClass, parent) {
+        const entry = new St.BoxLayout({style_class: 'ramguard-legend-entry'});
+        entry.add_child(new St.Widget({
+            style_class: `ramguard-dot ${dotClass}`,
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        entry.add_child(makeLabel(name, 'ramguard-legend-name', SECONDARY_OPACITY));
+        const value = makeLabel('', 'ramguard-legend-value');
+        entry.add_child(value);
+        parent.add_child(entry);
+        return value;
+    }
+
+    _buildFactRow(key, parent) {
+        const row = new St.BoxLayout({style_class: 'ramguard-fact', x_expand: true});
+        row.add_child(makeLabel(key, 'ramguard-fact-key', SECONDARY_OPACITY));
+        const value = makeLabel('—', 'ramguard-fact-value');
+        value.x_expand = true;
+        value.x_align = Clutter.ActorAlign.END;
+        row.add_child(value);
+        parent.add_child(row);
+        return value;
+    }
+
+    _buildProcessRow() {
+        const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        item.add_style_class_name('ramguard-process');
+
+        const name = makeLabel('', 'ramguard-process-name');
+        const count = makeLabel('', 'ramguard-process-count', SECONDARY_OPACITY);
+        const size = makeLabel('', 'ramguard-process-size');
+        size.x_expand = true;
+        size.x_align = Clutter.ActorAlign.END;
+
+        const button = new St.Button({
+            style_class: 'ramguard-quit',
+            child: makeLabel('Quit', 'ramguard-quit-label', SECONDARY_OPACITY),
+            can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        item.add_child(name);
+        item.add_child(count);
+        item.add_child(size);
+        item.add_child(button);
+        item.visible = false;
+        this.menu.addMenuItem(item);
+
+        const row = {item, name, count, size, button, group: null, armed: false, disarmId: 0};
+        button.connect('clicked', () => this._onQuitClicked(row));
+        return row;
+    }
+
+    /* Two steps, because a misclick here closes someone's browser. */
+    _onQuitClicked(row) {
+        if (!row.group)
+            return;
+
+        if (!row.armed) {
+            this._armRow(row);
+            return;
+        }
+
+        this._disarmRow(row);
+        this._terminate(row.group);
+        this._refreshProcessRows();
+    }
+
+    _armRow(row) {
+        this._disarmAllRows();
+        row.armed = true;
+        row.button.add_style_class_name('ramguard-quit-armed');
+        row.button.child.text = 'Confirm';
+        row.button.child.opacity = 255;
+        row.disarmId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CONFIRM_TIMEOUT_MS, () => {
+            row.disarmId = 0;
+            this._disarmRow(row);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _disarmRow(row) {
+        if (row.disarmId) {
+            GLib.source_remove(row.disarmId);
+            row.disarmId = 0;
+        }
+        row.armed = false;
+        row.button.remove_style_class_name('ramguard-quit-armed');
+        row.button.child.text = 'Quit';
+        row.button.child.opacity = SECONDARY_OPACITY;
+    }
+
+    _disarmAllRows() {
+        for (const row of this._processRows) {
+            if (row.armed || row.disarmId)
+                this._disarmRow(row);
+        }
+    }
+
+    _startTicking() {
+        this._stopTicking();
+        const interval = this._settings.get_int('refresh-interval');
+        this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+            this._tick();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _stopTicking() {
+        if (this._tickId) {
+            GLib.source_remove(this._tickId);
+            this._tickId = 0;
+        }
+    }
+
+    _tick() {
+        this._sample(true);
+    }
+
+    _sample(evaluateGuard) {
+        const memory = readMemory();
+        if (!memory)
+            return;
+
+        const stall = readStall();
+        const usedPercent = (memory.apps / memory.total) * 100;
+
+        this._updatePanel(memory, usedPercent, stall);
+
+        /* Walking /proc costs ~20 ms, so it only happens with the menu open. */
+        if (this.menu.isOpen) {
+            this._updateMenu(memory, stall);
+            this._refreshProcessRows();
+        }
+
+        if (evaluateGuard)
+            this._evaluateGuard(memory, usedPercent, stall);
+    }
+
+    _updatePanel(memory, usedPercent, stall) {
+        let text;
+        switch (this._settings.get_string('panel-text')) {
+        case 'used':
+            text = formatSize(memory.apps, true);
+            break;
+        case 'available':
+            text = formatSize(memory.available, true);
+            break;
+        case 'none':
+            text = '';
+            break;
+        default:
+            text = `${Math.round(usedPercent)}%`;
+        }
+
+        if (this._panelLabel.text !== text)
+            this._panelLabel.text = text;
+
+        const fraction = Math.min(memory.apps / memory.total, 1);
+        const track = this._panelMeterTrackWidth();
+        this._setWidth(this._panelMeterFill, 'panel', Math.max(1, Math.round(track * fraction)));
+
+        const level = this._levelFor(usedPercent, stall);
+        if (level !== this._panelLevel) {
+            this._panelBox.remove_style_class_name('ramguard-warn');
+            this._panelBox.remove_style_class_name('ramguard-critical');
+            if (level === Level.WARN)
+                this._panelBox.add_style_class_name('ramguard-warn');
+            else if (level === Level.CRITICAL)
+                this._panelBox.add_style_class_name('ramguard-critical');
+            this._panelLevel = level;
+        }
+    }
+
+    _updateMenu(memory, stall) {
+        this._usedLabel.text = formatSize(memory.apps);
+        this._totalLabel.text = `used of ${formatSize(memory.total)}`;
+
+        this._meterFractions = {
+            apps: memory.apps / memory.total,
+            cache: memory.cache / memory.total,
+        };
+        this._layoutMeter();
+
+        this._appsLegend.text = formatSize(memory.apps);
+        this._cacheLegend.text = formatSize(memory.cache);
+        this._freeLegend.text = formatSize(memory.free);
+
+        this._availableValue.text = formatSize(memory.available);
+
+        if (memory.swapTotal === 0) {
+            this._swapValue.text = 'none';
+        } else {
+            const ratio = readZramRatio();
+            const swap = `${formatSize(memory.swapUsed)} of ${formatSize(memory.swapTotal)}`;
+            this._swapValue.text = ratio > 1 ? `${swap} · ${ratio.toFixed(1)}× compressed` : swap;
+        }
+
+        this._stallValue.text = `${stall.toFixed(1)}% of the last 10 s`;
+        this._stallValue.opacity = stall >= this._settings.get_int('stall-threshold') ? 255 : SECONDARY_OPACITY;
+
+        const action = this._settings.get_string('guard-action') === 'terminate'
+            ? `quits the largest app at ${this._settings.get_int('critical-threshold')}%`
+            : `asks before quitting anything at ${this._settings.get_int('critical-threshold')}%`;
+        this._guardHint.text =
+            `Warns at ${this._settings.get_int('warn-threshold')}% used, ${action} ` +
+            `or when stalls pass ${this._settings.get_int('stall-threshold')}%.`;
+    }
+
+    /* Clutter's box layout has no notion of proportional children, so the two
+     * measured segments are sized by hand and the remainder is left to expand. */
+    _layoutMeter() {
+        const width = this._meterTrack.get_width() - 2 * SEGMENT_GAP;
+        if (width <= 0)
+            return;
+        this._setWidth(this._appsSegment, 'apps', Math.round(width * this._meterFractions.apps));
+        this._setWidth(this._cacheSegment, 'cache', Math.round(width * this._meterFractions.cache));
+    }
+
+    _refreshProcessRows() {
+        const groups = readProcessGroups().slice(0, TOP_PROCESS_ROWS);
+
+        this._emptyRow.visible = groups.length === 0;
+
+        this._processRows.forEach((row, index) => {
+            const group = groups[index];
+            row.item.visible = group !== undefined;
+            if (!group) {
+                row.group = null;
+                return;
+            }
+
+            if (row.group?.name !== group.name && row.armed)
+                this._disarmRow(row);
+
+            row.group = group;
+            row.name.text = group.name;
+            row.count.text = group.count > 1 ? `${group.count} processes` : '';
+            row.size.text = formatSize(group.rss);
+            row.button.visible = !this._isProtected(group.name);
+        });
+    }
+
+    _levelFor(usedPercent, stall) {
+        if (usedPercent >= this._settings.get_int('critical-threshold') ||
+            stall >= this._settings.get_int('stall-threshold'))
+            return Level.CRITICAL;
+        if (usedPercent >= this._settings.get_int('warn-threshold'))
+            return Level.WARN;
+        return Level.NORMAL;
+    }
+
+    _isProtected(name) {
+        return this._settings.get_strv('protected-processes').some(
+            entry => entry.endsWith('-') ? name.startsWith(entry) : name === entry);
+    }
+
+    _resetGuardState() {
+        this._pendingLevel = Level.NORMAL;
+        this._levelStreak = 0;
+        this._actedLevel = Level.NORMAL;
+    }
+
+    _evaluateGuard(memory, usedPercent, stall) {
+        if (!this._settings.get_boolean('guard-enabled')) {
+            this._resetGuardState();
+            return;
+        }
+
+        const level = this._levelFor(usedPercent, stall);
+
+        if (level === this._pendingLevel) {
+            this._levelStreak += 1;
+        } else {
+            this._pendingLevel = level;
+            this._levelStreak = 1;
+        }
+
+        if (level === Level.NORMAL) {
+            this._actedLevel = Level.NORMAL;
+            return;
+        }
+
+        if (this._levelStreak < LEVEL_HOLD_TICKS)
+            return;
+
+        const now = GLib.get_monotonic_time();
+        const repeating = level <= this._actedLevel;
+        if (repeating && now - this._lastActionTime < ACTION_COOLDOWN)
+            return;
+        if (repeating && level === Level.WARN)
+            return;
+
+        this._actedLevel = level;
+        this._lastActionTime = now;
+        this._act(level, memory, usedPercent, stall);
+    }
+
+    _act(level, memory, usedPercent, stall) {
+        const biggest = readProcessGroups().find(group => !this._isProtected(group.name));
+        const percent = Math.round(usedPercent);
+
+        if (level === Level.WARN) {
+            const body = biggest
+                ? `${formatSize(memory.available)} left. ${biggest.name} is holding ${formatSize(biggest.rss)}.`
+                : `${formatSize(memory.available)} left.`;
+            this._notify(`Memory is ${percent}% full`, body, MessageTray.Urgency.NORMAL);
+            return;
+        }
+
+        const reason = stall >= this._settings.get_int('stall-threshold')
+            ? `The desktop stalled on memory for ${stall.toFixed(0)}% of the last 10 seconds.`
+            : `Memory is ${percent}% full and ${formatSize(memory.available)} is left.`;
+
+        if (!biggest) {
+            this._notify('Out of memory', reason, MessageTray.Urgency.CRITICAL);
+            return;
+        }
+
+        if (this._settings.get_string('guard-action') === 'terminate') {
+            this._terminate(biggest);
+            this._notify(
+                `Quit ${biggest.name}`,
+                `${reason} It was holding ${formatSize(biggest.rss)}.`,
+                MessageTray.Urgency.CRITICAL);
+            return;
+        }
+
+        const notification = this._notify(
+            `Memory is ${percent}% full`,
+            `${reason} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
+            MessageTray.Urgency.CRITICAL);
+        notification?.addAction(`Quit ${biggest.name}`, () => this._terminate(biggest));
+    }
+
+    _terminate(group) {
+        try {
+            Gio.Subprocess.new(['kill', '-TERM', `${group.rootPid}`], Gio.SubprocessFlags.NONE);
+        } catch (error) {
+            console.error(`[ramguard] could not terminate ${group.name}: ${error}`);
+        }
+    }
+
+    _notify(title, body, urgency) {
+        if (!this._notificationSource) {
+            this._notificationSource = new MessageTray.Source({
+                title: 'RAM Guard',
+                icon: new Gio.ThemedIcon({name: 'utilities-system-monitor-symbolic'}),
+            });
+            this._notificationSource.connect('destroy', () => {
+                this._notificationSource = null;
+            });
+            Main.messageTray.add(this._notificationSource);
+        }
+
+        const notification = new MessageTray.Notification({
+            source: this._notificationSource,
+            title,
+            body,
+        });
+        notification.urgency = urgency;
+        this._notificationSource.addNotification(notification);
+        return notification;
+    }
+
+    destroy() {
+        this._stopTicking();
+        this._disarmAllRows();
+        this._settings.disconnectObject(this);
+        this._notificationSource?.destroy();
+        this._notificationSource = null;
+        super.destroy();
+    }
+});
+
+export default class RamGuardExtension extends Extension {
+    enable() {
+        this._indicator = new RamGuardIndicator(this);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+        this._indicator.start();
+    }
+
+    disable() {
+        this._indicator?.destroy();
+        this._indicator = null;
+    }
+}
