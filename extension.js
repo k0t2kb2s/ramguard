@@ -41,6 +41,19 @@ const CONFIRM_TIMEOUT_MS = 4000;
 
 const Level = {NORMAL: 0, WARN: 1, CRITICAL: 2};
 
+/* Video memory is the other ceiling this machine runs into, and on a 4 GB card
+ * it is the one that gets hit first. When it fills, the graphics driver spills
+ * textures into system RAM through raw page allocations: memory that shows up
+ * in no process's RSS and is charged to no cgroup, so neither this guard's
+ * process list nor a MemoryHigh= limit can see it or give it back.
+ *
+ * Reading it costs a process spawn, so it is only asked for while memory is
+ * already tight or the menu is open, and at most this often. */
+const VRAM_PROBE_INTERVAL = 10 * 1000 * 1000;
+
+/* Below this much free video memory the driver is certainly spilling. */
+const VRAM_EXHAUSTED = 128 * MIB;
+
 function readFile(path) {
     try {
         const [ok, contents] = GLib.file_get_contents(path);
@@ -108,6 +121,33 @@ function readStall() {
         return 0;
     const match = /^full\s+avg10=([\d.]+)/m.exec(raw);
     return match ? parseFloat(match[1]) : 0;
+}
+
+/* Video memory totals from nvidia-smi, asked asynchronously so the shell never
+ * blocks on a process spawn. Calls back with {total, free} in bytes, or null if
+ * the card could not be read. */
+function probeVram(cancellable, onResult) {
+    let process;
+    try {
+        process = Gio.Subprocess.new(
+            ['nvidia-smi', '--query-gpu=memory.total,memory.free',
+                '--format=csv,noheader,nounits'],
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    } catch (error) {
+        onResult(null);
+        return;
+    }
+
+    process.communicate_utf8_async(null, cancellable, (source, result) => {
+        try {
+            const [, stdout] = source.communicate_utf8_finish(result);
+            const [total, free] = stdout.trim().split(',').map(field => parseInt(field, 10));
+            const usable = Number.isFinite(total) && Number.isFinite(free);
+            onResult(usable ? {total: total * MIB, free: free * MIB} : null);
+        } catch (error) {
+            onResult(null);
+        }
+    });
 }
 
 /* Compression ratio of the zram swap device, if there is one. */
@@ -226,6 +266,11 @@ class RamGuardIndicator extends PanelMenu.Button {
          * every tick and makes the panel complain about stage views. */
         this._panelMeterWidth = 0;
         this._appliedWidths = new Map();
+
+        this._vram = null;
+        this._vramProbe = null;
+        this._vramProbedAt = 0;
+        this._hasNvidia = GLib.find_program_in_path('nvidia-smi') !== null;
 
         this._buildPanelButton();
         this._buildMenu();
@@ -370,6 +415,7 @@ class RamGuardIndicator extends PanelMenu.Button {
             style_class: 'ramguard-facts',
         });
         this._availableValue = this._buildFactRow('Available', facts);
+        this._vramValue = this._buildFactRow('Video memory', facts);
         this._swapValue = this._buildFactRow('Swap', facts);
         this._stallValue = this._buildFactRow('Stalled on memory', facts);
         column.add_child(facts);
@@ -535,6 +581,10 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         this._updatePanel(memory, usedPercent, stall);
 
+        /* Only worth a process spawn when the numbers are about to matter. */
+        if (this.menu.isOpen || this._levelFor(usedPercent, stall) !== Level.NORMAL)
+            this._refreshVram();
+
         /* Walking /proc costs ~20 ms, so it only happens with the menu open. */
         if (this.menu.isOpen) {
             this._updateMenu(memory, stall);
@@ -580,6 +630,27 @@ class RamGuardIndicator extends PanelMenu.Button {
         }
     }
 
+    /* Keeps this._vram fresh enough to explain a warning. The answer arrives
+     * asynchronously and is used by the next evaluation, a few seconds later,
+     * which is soon enough for a notification and costs the shell nothing. */
+    _refreshVram() {
+        const now = GLib.get_monotonic_time();
+        if (!this._hasNvidia || this._vramProbe ||
+            now - this._vramProbedAt < VRAM_PROBE_INTERVAL)
+            return;
+
+        this._vramProbedAt = now;
+        this._vramProbe = new Gio.Cancellable();
+        probeVram(this._vramProbe, result => {
+            this._vramProbe = null;
+            this._vram = result;
+        });
+    }
+
+    _vramIsFull() {
+        return this._vram !== null && this._vram.free <= VRAM_EXHAUSTED;
+    }
+
     _updateMenu(memory, stall) {
         this._usedLabel.text = formatSize(memory.apps);
         this._totalLabel.text = `used of ${formatSize(memory.total)}`;
@@ -595,6 +666,15 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._freeLegend.text = formatSize(memory.free);
 
         this._availableValue.text = formatSize(memory.available);
+
+        if (!this._hasNvidia)
+            this._vramValue.text = 'no NVIDIA card';
+        else if (this._vram === null)
+            this._vramValue.text = 'reading…';
+        else
+            this._vramValue.text =
+                `${formatSize(this._vram.total - this._vram.free)} of ${formatSize(this._vram.total)}`;
+        this._vramValue.opacity = this._vramIsFull() ? 255 : SECONDARY_OPACITY;
 
         if (memory.swapTotal === 0) {
             this._swapValue.text = 'none';
@@ -707,12 +787,18 @@ class RamGuardIndicator extends PanelMenu.Button {
     _act(level, memory, usedPercent, stall) {
         const biggest = readProcessGroups().find(group => !this._isProtected(group.name));
         const percent = Math.round(usedPercent);
+        const vramFull = this._vramIsFull();
+        const vramNote = vramFull
+            ? ` Video memory is full (${formatSize(this._vram.free)} free of ` +
+              `${formatSize(this._vram.total)}), so the graphics driver is spilling ` +
+              `textures into RAM. Lower texture quality or resolution.`
+            : '';
 
         if (level === Level.WARN) {
             const body = biggest
                 ? `${formatSize(memory.available)} left. ${biggest.name} is holding ${formatSize(biggest.rss)}.`
                 : `${formatSize(memory.available)} left.`;
-            this._notify(`Memory is ${percent}% full`, body, MessageTray.Urgency.NORMAL);
+            this._notify(`Memory is ${percent}% full`, body + vramNote, MessageTray.Urgency.NORMAL);
             return;
         }
 
@@ -721,11 +807,15 @@ class RamGuardIndicator extends PanelMenu.Button {
             : `Memory is ${percent}% full and ${formatSize(memory.available)} is left.`;
 
         if (!biggest) {
-            this._notify('Out of memory', reason, MessageTray.Urgency.CRITICAL);
+            this._notify('Out of memory', reason + vramNote, MessageTray.Urgency.CRITICAL);
             return;
         }
 
-        if (this._settings.get_string('guard-action') === 'terminate') {
+        /* Quitting the largest app is the right reflex when an app is hoarding.
+         * It is the wrong one when the video card has overflowed: that memory is
+         * the driver's, no process will hand it back, and killing something the
+         * user was working in changes nothing. Explain it and let them choose. */
+        if (this._settings.get_string('guard-action') === 'terminate' && !vramFull) {
             this._terminate(biggest);
             this._notify(
                 `Quit ${biggest.name}`,
@@ -736,7 +826,7 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         const notification = this._notify(
             `Memory is ${percent}% full`,
-            `${reason} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
+            `${reason}${vramNote} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
             MessageTray.Urgency.CRITICAL);
         notification?.addAction(`Quit ${biggest.name}`, () => this._terminate(biggest));
     }
@@ -773,6 +863,8 @@ class RamGuardIndicator extends PanelMenu.Button {
 
     destroy() {
         this._stopTicking();
+        this._vramProbe?.cancel();
+        this._vramProbe = null;
         this._disarmAllRows();
         this._settings.disconnectObject(this);
         this._notificationSource?.destroy();
