@@ -1,183 +1,277 @@
 # RAM Guard
 
-Индикатор памяти в топбаре GNOME + сторож, который реагирует на нехватку RAM
-до того, как рабочий стол уйдёт в ступор.
+A memory indicator for the GNOME top bar, and a guard that reacts to memory
+pressure before the desktop stops responding.
 
-Написано под конкретную машину: Fedora 44, GNOME Shell 50, Wayland, 16 ГБ RAM,
-своп — только zram.
+GNOME Shell 48–51. Wayland and X11.
 
----
-
-## Зачем это появилось
-
-Система намертво вставала при заполнении памяти (Chrome на 40+ процессов),
-помогал только ребут. Виноват был **не** Chrome, а настройка ядра:
-
-```
-vm.swappiness = 10        # значение под ДИСКОВЫЙ своп
-```
-
-Своп на этой машине — только `zram` (сжатая память внутри RAM). При
-`swappiness = 10` ядро отказывалось сжимать анонимные страницы в zram и вместо
-этого выбрасывало page cache, перечитывая бинарники с зашифрованного диска по
-кругу. Классический thrash: zram стоит почти пустой, диск молотит, курсор не
-двигается.
-
-`systemd-oomd` при этом работал, но его дефолт (60 % pressure в течение 30 с)
-срабатывает уже после того, как всё встало.
-
-Лечение — в разделе [Системная обвязка](#системная-обвязка). Расширение само по
-себе фризы не чинит, оно даёт **видимость** и ранние предупреждения.
+*Also available in [Russian](README.ru.md).*
 
 ---
 
-## Что показывает
+## Why this exists
 
-**В панели:** процент занятой памяти и тонкая полоска-заполнение под ним.
-Состояние читается и по длине полоски, не только по цвету: нейтральный до 80 %,
-жёлтый после, красный и жирный после 92 %.
+A machine with 16 GB of RAM and zram as its only swap would lock up solid when
+memory filled — a browser with forty-odd processes was enough — and only a
+reboot brought it back. The browser was not the problem. This was:
 
-**В меню:**
+```
+vm.swappiness = 10        # a value tuned for swap on a disk
+```
 
-| Блок | Что в нём |
+With swap on a disk, a low swappiness is right: writing a page out is
+expensive, so the kernel should drop file cache instead. With swap in zram,
+that reasoning inverts. Compressing a page costs microseconds, while dropping
+cache means re-reading the binary from an encrypted disk moments later. The
+kernel was choosing the expensive option every time: zram sat nearly empty, the
+disk thrashed, and the cursor stopped moving.
+
+`systemd-oomd` was running, but at its defaults it intervenes once pressure has
+already been sustained — after the desktop is gone, not before.
+
+Two things came out of that. One is the [system
+configuration](#the-system-side), which is what actually prevents the freeze.
+The other is this extension, which makes the state visible early enough to do
+something about it. **The extension alone does not fix freezes** — it shows
+them coming.
+
+---
+
+## What it shows
+
+**In the panel:** the share of memory in use, with a hairline meter beneath it.
+The state is carried by the meter's length as well as its colour, so it
+survives both colour blindness and a glance too quick to read a number.
+Neutral below 80%, amber past it, red and bold past 92%.
+
+**In the menu:**
+
+| Row | What it is |
 | --- | --- |
-| Заголовок | сколько занято из скольких |
-| Полоса | три капсулы: apps / reclaimable cache / free — в пропорции |
-| Available | оценка ядра `MemAvailable`, а не `MemFree` |
-| Swap | сколько в zram и текущий коэффициент сжатия |
-| Stalled on memory | `full avg10` из `/proc/pressure/memory` |
-| Holding the most | топ-5 процессов, сгруппированных по имени |
-| Memory guard | выключатель сторожа + текущие пороги |
+| Headline | how much is held, out of how much exists |
+| Meter | three capsules — apps / reclaimable cache / free — in proportion |
+| Available | the kernel's own `MemAvailable`, not `MemFree` |
+| Video memory | used and total VRAM, when an NVIDIA card is present |
+| Swap | how much swap is in use, and how full it is |
+| Stalled on memory | `full avg10` from `/proc/pressure/memory` |
+| Free memory | asks the kernel to reclaim, without closing anything |
+| Holding the most | the top five processes, grouped by name |
+| Memory guard | the guard's switch and its current thresholds |
 
-`Stalled on memory` — самая полезная строка. Это доля последних 10 секунд, в
-которую **все** задачи стояли и ждали память. Она растёт раньше, чем кончается
-свободная память, и предсказывает фриз лучше любого процента занятости.
+**`Stalled on memory` is the row worth watching.** It is the share of the last
+ten seconds in which *every* task was blocked waiting for memory. It rises
+before free memory runs out, which makes it a better predictor of a freeze than
+any percentage of memory used.
 
-Процессы группируются по имени, поэтому Chrome — это одна строка на все свои
-40+ процессов, а не 40 строк по 200 МиБ. Считается RSS: у браузеров он завышен
-из-за разделяемой памяти, но для вопроса «кто здесь самый жирный» этого хватает.
+**`Swap` reports how full it is, not how well it compresses.** A good
+compression ratio is no comfort once there is no room left — and the difference
+matters, because it decides what happens next. While swap has room, memory
+pressure arrives as slowness and can be waited out. Once swap is gone, the
+kernel's only remaining move is to kill something.
 
-Кнопка `Quit` двухшаговая: первый клик меняет надпись на `Confirm`, второй
-отправляет `SIGTERM` предку группы (чтобы приложение само закрыло свои
-дочерние процессы). Через 4 секунды без подтверждения кнопка возвращается.
+**Processes are grouped by name**, so a browser is one row covering all forty
+of its processes rather than forty rows of 200 MiB each. The figure is RSS,
+which overstates browsers because of shared memory, but the question here is
+"who is the heaviest", and for that it is good enough.
 
-## Что делает сторож
+### Free memory
 
-Каждый тик (по умолчанию 2 с) считаются процент занятой памяти и столл:
+The menu's `Free memory` button asks the kernel to reclaim from this session's
+`app.slice`: cold anonymous pages are compressed into swap, clean file pages are
+dropped. Unlike quitting an application, **this loses no work**, which makes it
+the right thing to try first.
 
-* **80 %** — уведомление с указанием, кто держит больше всех;
-* **92 % или столл > 15 %** — либо уведомление с кнопкой «Quit chrome», либо
-  автоматическое завершение самого жирного незащищённого процесса (настраивается).
+It reports what it actually achieved, measured either side of the request
+rather than assumed — under real pressure the kernel often cannot free the full
+amount, and a button that always claimed success would teach you to ignore it.
 
-Порог должен продержаться два тика подряд, между действиями — минута паузы,
-так что всплеск от старта сборки или тяжёлой страницы ничего не запускает.
+Two honest limits:
 
-**Ограничение, которое важно понимать:** это JavaScript внутри `gnome-shell`.
-Когда система реально уходит в thrash, шелл перестаёт получать процессорное
-время и его таймеры не срабатывают. Поэтому расширение — это глаза и ранняя
-реакция, а настоящий предохранитель — `earlyoom` (см. ниже).
+- It can only *move* pages somewhere. Once swap is full, cold anonymous pages
+  have nowhere to go and only cache can be given back. The button says so
+  instead of pretending otherwise.
+- It needs a delegated `app.slice`, which is how systemd user sessions are
+  normally set up. Where there isn't one, the button is not shown at all.
+
+### Video memory
+
+On a machine whose graphics card fills before system RAM does, the driver
+spills textures into system memory through raw page allocations. That memory
+appears in no process's RSS and is charged to no cgroup — so the process list
+here cannot see it, and neither can a `MemoryHigh=` limit.
+
+The result is a desktop that stalls while every number looks reasonable. When
+an NVIDIA card is present, free VRAM is read from `nvidia-smi` so a warning the
+process list cannot explain has a visible cause. The probe costs a process
+spawn, so it runs asynchronously, at most once every ten seconds, and only
+while memory is already tight or the menu is open. Without `nvidia-smi` the row
+is simply absent.
 
 ---
 
-## Установка
+## What the guard does
+
+Every tick — two seconds by default — it takes the share of memory in use and
+the stall figure:
+
+- **80%** — a notification naming whatever is holding the most.
+- **92%, or a stall above 15%** — either a notification offering to act, or
+  quitting the largest unprotected process outright. Which one is a setting.
+
+A threshold has to hold for two consecutive ticks, and there is a minute
+between actions, so a spike from a build starting or a heavy page loading does
+not trigger anything.
+
+Where the notification offers an action, freeing memory is offered ahead of
+quitting anything — but only while swap has room to accept pages. With swap
+full it would be a button that does nothing.
+
+**A limit worth understanding:** this is JavaScript inside `gnome-shell`. When
+the system genuinely thrashes, the shell stops getting scheduled and its timers
+do not fire. So treat this as eyes and an early reaction — the real backstop is
+`earlyoom`, below.
+
+---
+
+## Install
 
 ```sh
-make link     # шелл читает прямо из этой папки (для разработки)
-# или
-make install  # обычная копия в ~/.local/share/gnome-shell/extensions
+make install   # copy into ~/.local/share/gnome-shell/extensions
+# or
+make link      # symlink this directory, for development
 ```
 
-Затем **logout → login** (на Wayland шелл нельзя перезапустить на лету;
-блокировка экрана не считается) и:
+Then **log out and back in** — on Wayland the shell cannot be restarted in
+place, and locking the screen does not count — and:
 
 ```sh
 gnome-extensions enable ramguard@obs1d1an.tech
 ```
 
-Настройки — `gnome-extensions prefs ramguard@obs1d1an.tech` или через меню
-расширения.
+## Settings
 
-## Настройки
+`gnome-extensions prefs ramguard@obs1d1an.tech`, or from the menu.
 
-| Ключ | По умолчанию | Что делает |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `panel-text` | `percent` | что за число в панели: процент / занято / доступно / только полоска |
-| `show-meter` | `true` | показывать полоску под числом |
-| `refresh-interval` | `2` | секунд между замерами |
-| `guard-enabled` | `true` | сторож включён |
-| `warn-threshold` | `80` | процент занятой памяти для предупреждения |
-| `critical-threshold` | `92` | процент для действия |
-| `stall-threshold` | `15` | процент столла для действия, независимо от занятости |
-| `guard-action` | `notify` | `notify` (спросить) или `terminate` (закрыть самому) |
-| `protected-processes` | сессионные | что не трогать никогда; хвостовой дефис = префикс |
+| `panel-text` | `percent` | what the panel shows: percent / used / available / meter only |
+| `show-meter` | `true` | show the hairline meter under the number |
+| `refresh-interval` | `2` | seconds between samples |
+| `guard-enabled` | `true` | guard is active |
+| `warn-threshold` | `80` | percent used that warrants a warning |
+| `critical-threshold` | `92` | percent used that warrants action |
+| `stall-threshold` | `15` | stall percent that warrants action, whatever the usage |
+| `guard-action` | `notify` | `notify` (ask first) or `terminate` (act directly) |
+| `protected-processes` | session processes | never touch these; a trailing dash matches a prefix |
 
 ---
 
-## Системная обвязка
+## The system side
 
-Расширение — верхний слой. Всё остальное живёт вне его и работает, даже когда
-шелл не отвечает.
+The extension is the top layer. Everything below it keeps working when the
+shell does not, and this is the part that actually prevents freezes. These are
+the author's values for a 16 GB laptop with zram-only swap — the reasoning
+generalises, the numbers should be adapted.
 
-**1. `/etc/sysctl.d/90-zram-tuning.conf`** — главный фикс, без него остальное
-полумеры:
+**1. `/etc/sysctl.d/90-zram-tuning.conf`** — the main fix:
 
 ```
-vm.swappiness = 180            # предпочитать zram выбрасыванию page cache
-vm.page-cluster = 0            # у zram нет seek, read-ahead только вредит
-vm.watermark_scale_factor = 125  # начинать reclaim раньше
+vm.swappiness = 120            # prefer compressing pages over dropping cache
+vm.page-cluster = 0            # zram has no seek cost; read-ahead only wastes
+vm.watermark_scale_factor = 125  # start reclaiming earlier
 ```
 
-**2. `/etc/systemd/zram-generator.conf`** — `compression-algorithm = zstd`
-вместо `lzo-rle`. На этой машине сжатие выросло с 2.8× до 3.9×.
+Above 100, swappiness lets the kernel prefer swap over cache eviction, which is
+the right bias when swap is compressed memory. **This value only makes sense
+for zram-only swap** — with a disk swapfile in the mix it drives pages onto the
+slow device.
 
-**3. `~/.config/systemd/user/app.slice.d/50-ramguard.conf`** — мягкий потолок
-на всё, что запущено с рабочего стола:
+**2. `/etc/systemd/zram-generator.conf`** — `zstd`, and a device large enough
+that swap does not run dry:
+
+```
+zram-size = 24576
+zram-resident-limit = 6144
+compression-algorithm = zstd
+```
+
+`zram-resident-limit` is the safety net. zram holds compressed pages in RAM, so
+a device sized optimistically can consume the memory it exists to conserve if a
+workload compresses badly. The limit caps the *real* memory it may hold: past
+that it refuses pages, swap reports full, and `earlyoom` takes over — a
+predictable failure rather than a slow one.
+
+**3. `~/.config/systemd/user/app.slice.d/50-ramguard.conf`** — a soft ceiling
+on everything launched from the desktop:
 
 ```
 [Slice]
-MemoryHigh=13G
+MemoryHigh=10G
 ```
 
-`MemoryHigh` — это не убийство, а тормоз: за этой границей ядро агрессивно
-свопит и reclaim'ит именно `app.slice`, вместо того чтобы выдавливать из
-памяти шелл и системные сервисы. «Машина зависла» превращается в «Chrome
-подтормаживает». Работает потому, что у `user@.service` есть
-`Delegate=cpu io memory`. Менять — правкой файла и `systemctl --user daemon-reload`.
+`MemoryHigh` throttles rather than kills: past it, the kernel reclaims and
+swaps `app.slice` hard instead of squeezing the shell and system services out
+of RAM. "The machine froze" becomes "the browser got slow". It works because
+`user@.service` has `Delegate=cpu io memory`.
 
-**4. `earlyoom`** + `/etc/systemd/system/earlyoom.service.d/50-ramguard.conf`:
+Leave real headroom. The kernel, the shell and zram's own compressed pages all
+need room, and a ceiling set too close to total RAM only engages once the
+machine is already swapping — which is too late to help.
+
+Note that `systemctl show app.slice` reports the *system* slice, which always
+says `MemoryHigh=infinity`. The one that matters is
+`systemctl --user show app.slice`.
+
+**4. `earlyoom`** with `/etc/systemd/system/earlyoom.service.d/50-ramguard.conf`:
 
 ```
 ExecStart=
-ExecStart=/usr/bin/earlyoom -r 3600 -m 6,3 -s 15,5 -n \
+ExecStart=/usr/bin/earlyoom -r 3600 -m 8,4 -s 100,100 -n \
   --avoid "^(systemd.*|gnome-shell|gnome-session.*|gdm.*|Xwayland|pipewire.*|wireplumber|dbus-.*|sshd)$" \
   --prefer "^(chrome|firefox|Discord|vesktop.bin|electron|code)$"
 ```
 
-Аргументы заданы drop-in'ом, а не через `/etc/default/earlyoom`: systemd не
-разбирает кавычки внутри развёрнутой переменной, и регексы бы поломались на
-пробелах.
+This is the backstop that works when the shell cannot run. Three things are
+easy to get wrong:
 
-Учти: earlyoom 1.9 считает проценты не от `MemTotal`, а от **user mem total**
-(здесь 12318 МиБ вместо 15767 — за вычетом неосвобождаемой памяти ядра). То
-есть `-m 6,3` — это 739 МиБ на `SIGTERM` и 370 МиБ на `SIGKILL`, и только если
-zram при этом тоже забит.
+- **earlyoom ANDs its memory and swap conditions.** `-s 15,5` means "act only
+  once swap is also 85% full", and with a large swap that moment may never
+  arrive in time — the guard stays silent through the entire freeze. `-s
+  100,100` makes the swap condition always true, leaving `-m` in charge.
+- **Set the arguments through a drop-in, not `/etc/default/earlyoom`.** systemd
+  does not split a quoted string inside an expanded variable, so the regexes
+  break on their spaces.
+- **earlyoom 1.9 takes its percentages from "user mem total"**, not `MemTotal`
+  — unreclaimable kernel memory is excluded first, which on one machine meant
+  12318 MiB rather than 15767.
 
-`systemd-oomd` оставлен как есть — он работает на уровне cgroup pressure и
-дополняет earlyoom, который смотрит на абсолютные значения.
+`systemd-oomd` is left alone. It works on cgroup pressure and complements
+earlyoom, which looks at absolute figures. Lowering its limit from the default
+`80%` is worth considering: by then the session is usually unusable already.
 
 ---
 
-## Разработка
+## Development
 
-Проверить расширение до релогина можно во вложенной сессии. В GNOME 50 опцию
-`--nested` убрали, вместо неё `--devkit`:
+The shell caches a `.js` module for the lifetime of the process, so JavaScript
+changes need a re-login. `stylesheet.css` is re-read on enable, so
+`make disable && make enable` is enough for styling.
+
+Errors from a running instance:
+
+```sh
+journalctl -b 0 --user --since "-10 min" | grep -i ramguard
+```
+
+To test before logging out, use a nested session. GNOME 50 replaced `--nested`
+with `--devkit`:
 
 ```sh
 dbus-daemon --session --address=unix:path=/tmp/nested-bus --fork
 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/nested-bus gnome-shell --devkit
 ```
 
-Состояние расширения в этой сессии:
+Whether it loaded there:
 
 ```sh
 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/nested-bus \
@@ -186,16 +280,12 @@ gdbus call --session --dest org.gnome.Shell.Extensions \
   --method org.gnome.Shell.Extensions.GetExtensionInfo ramguard@obs1d1an.tech
 ```
 
-`state: 1` — включено, `error` — пусто. Скриншот оттуда снять нельзя:
-`org.gnome.Shell.Screenshot` отдаёт `AccessDenied`, Screencast — «Area is
-off-screen», X11-фолбэка в 50-й больше нет.
+`state: 1` means enabled, with `error` empty. Screenshots cannot be taken from
+a nested session: `org.gnome.Shell.Screenshot` returns `AccessDenied`,
+Screencast reports the area as off-screen, and there is no X11 fallback left.
 
-Ошибки уже работающего расширения:
+---
 
-```sh
-journalctl -b 0 --user --since "-10 min" | grep -i ramguard
-```
+## License
 
-Правки в `stylesheet.css` подхватываются по `make disable && make enable` —
-стили перечитываются при включении. Правки в `.js` требуют релогина: модуль
-кешируется на всю жизнь процесса шелла.
+GPL-2.0-or-later. See [LICENSE](LICENSE).
