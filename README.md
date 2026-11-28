@@ -156,13 +156,20 @@ gnome-extensions enable ramguard@obs1d1an.tech
 | --- | --- | --- |
 | `panel-text` | `percent` | what the panel shows: percent / used / available / meter only |
 | `show-meter` | `true` | show the hairline meter under the number |
-| `refresh-interval` | `2` | seconds between samples |
+| `refresh-interval` | `2` | seconds between samples while something is happening |
 | `guard-enabled` | `true` | guard is active |
 | `warn-threshold` | `80` | percent used that warrants a warning |
 | `critical-threshold` | `92` | percent used that warrants action |
 | `stall-threshold` | `15` | stall percent that warrants action, whatever the usage |
 | `guard-action` | `notify` | `notify` (ask first) or `terminate` (act directly) |
 | `protected-processes` | session processes | never touch these; a trailing dash matches a prefix |
+
+`refresh-interval` is the cadence while there is something to watch — a warning
+or critical level, or an open menu. With memory unremarkable and the menu shut,
+sampling slows to a multiple of it. A tick costs about 0.02 ms, so the work was
+never the issue; waking the CPU out of a deep idle state to do it costs more
+than the work does, and on a laptop that difference is battery. Pressure and an
+open menu both restore the configured cadence immediately.
 
 ---
 
