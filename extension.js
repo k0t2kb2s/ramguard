@@ -36,6 +36,13 @@ const LEVEL_HOLD_TICKS = 2;
 /* Minimum gap between two guard actions, in microseconds. */
 const ACTION_COOLDOWN = 60 * 1000 * 1000;
 
+/* While memory is unremarkable and the menu is shut, sampling slows down by
+ * this factor. A tick reads three small files and costs microseconds, but
+ * waking the CPU out of a deep idle state costs more than the work does, and
+ * on a laptop that difference is battery rather than throughput. Pressure and
+ * an open menu both restore the configured cadence immediately. */
+const IDLE_INTERVAL_FACTOR = 3;
+
 /* A primed "Confirm" button falls back to "Quit" if it is left alone. */
 const CONFIRM_TIMEOUT_MS = 4000;
 
@@ -280,22 +287,34 @@ function readProcessGroups() {
 
         let group = groups.get(process.name);
         if (!group) {
-            group = {name: process.name, rss: 0, count: 0, pids: new Set(), members: []};
+            group = {name: process.name, rss: 0, count: 0, pids: [], ppids: []};
             groups.set(process.name, group);
         }
         group.rss += process.rss;
         group.count += 1;
-        group.pids.add(process.pid);
-        group.members.push(process);
+        /* Two arrays of numbers rather than the parsed records themselves:
+         * only the pid pairs are needed after this loop, and keeping ~400
+         * short-lived objects alive until the end would hand the shell's
+         * collector a job it does not need on every walk. */
+        group.pids.push(process.pid);
+        group.ppids.push(process.ppid);
     }
     children.close(null);
 
     for (const group of groups.values()) {
         /* Terminating the ancestor lets the application shut its own helpers
          * down cleanly; killing a random helper just makes it respawn. */
-        const roots = group.members.filter(member => !group.pids.has(member.ppid));
-        const candidates = roots.length > 0 ? roots : group.members;
-        group.rootPid = candidates.reduce((a, b) => (a.pid <= b.pid ? a : b)).pid;
+        const owned = new Set(group.pids);
+        let root = Infinity;
+        for (let i = 0; i < group.pids.length; i++) {
+            if (!owned.has(group.ppids[i]) && group.pids[i] < root)
+                root = group.pids[i];
+        }
+        /* Every member's parent is inside the group when the real ancestor
+         * lives elsewhere, so fall back to the lowest pid in the group. */
+        group.rootPid = Number.isFinite(root)
+            ? root
+            : group.pids.reduce((a, b) => (a <= b ? a : b));
     }
 
     return [...groups.values()].sort((a, b) => b.rss - a.rss);
@@ -321,6 +340,8 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._extension = extension;
         this._settings = extension.getSettings();
         this._tickId = 0;
+        this._tickSeconds = 0;
+        this._groups = null;
         this._notificationSource = null;
         this._processRows = [];
         this._meterFractions = {apps: 0, cache: 0};
@@ -367,6 +388,10 @@ class RamGuardIndicator extends PanelMenu.Button {
                 this._sample(false);
             else
                 this._disarmAllRows();
+
+            /* An open menu gets the configured cadence for as long as somebody
+             * is actually reading the numbers, and gives it up on close. */
+            this._retimeIfNeeded();
         });
 
         this._applyPanelLayout();
@@ -613,6 +638,9 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         this._disarmRow(row);
         this._terminate(row.group);
+        /* The cached list still contains what was just killed, and this is a
+         * click rather than a tick, so nothing else will invalidate it. */
+        this._groups = null;
         this._refreshProcessRows();
     }
 
@@ -647,13 +675,39 @@ class RamGuardIndicator extends PanelMenu.Button {
         }
     }
 
+    /* The configured cadence while there is something to watch, a multiple of
+     * it while there is not. */
+    _tickInterval() {
+        const configured = this._settings.get_int('refresh-interval');
+        const watching = this.menu.isOpen || this._panelLevel !== Level.NORMAL;
+        return watching ? configured : configured * IDLE_INTERVAL_FACTOR;
+    }
+
     _startTicking() {
         this._stopTicking();
-        const interval = this._settings.get_int('refresh-interval');
-        this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+        const seconds = this._tickInterval();
+        this._tickSeconds = seconds;
+        this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
             this._tick();
-            return GLib.SOURCE_CONTINUE;
+
+            if (this._tickSeconds === this._tickInterval())
+                return GLib.SOURCE_CONTINUE;
+
+            /* The cadence changed. Forget this source's id before starting the
+             * replacement so _stopTicking leaves it alone: removing a source
+             * from inside its own callback and then returning REMOVE makes
+             * GLib complain about an id it has already dropped. */
+            this._tickId = 0;
+            this._startTicking();
+            return GLib.SOURCE_REMOVE;
         });
+    }
+
+    /* For cadence changes that happen outside a tick, where removing the
+     * pending source is safe. */
+    _retimeIfNeeded() {
+        if (this._tickId !== 0 && this._tickSeconds !== this._tickInterval())
+            this._startTicking();
     }
 
     _stopTicking() {
@@ -672,16 +726,23 @@ class RamGuardIndicator extends PanelMenu.Button {
         if (!memory)
             return;
 
+        /* Dropped once per sample. The menu and the guard both want the
+         * process list, and they share this single walk of /proc. */
+        this._groups = null;
+
         const stall = readStall();
         const usedPercent = (memory.apps / memory.total) * 100;
 
         this._updatePanel(memory, usedPercent, stall);
 
-        /* Only worth a process spawn when the numbers are about to matter. */
-        if (this.menu.isOpen || this._levelFor(usedPercent, stall) !== Level.NORMAL)
+        /* Video memory only ever explains a critical reading, and reading it
+         * costs a process spawn. At WARN — which on a loaded desktop is most
+         * of the day — the probe would run every ten seconds to tell nobody
+         * anything. */
+        if (this.menu.isOpen || this._levelFor(usedPercent, stall) === Level.CRITICAL)
             this._refreshVram();
 
-        /* Walking /proc costs ~20 ms, so it only happens with the menu open. */
+        /* Walking /proc costs a few milliseconds, so it waits for the menu. */
         if (this.menu.isOpen) {
             this._updateMenu(memory, stall);
             this._refreshProcessRows();
@@ -689,6 +750,13 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         if (evaluateGuard)
             this._evaluateGuard(memory, usedPercent, stall);
+    }
+
+    /* The process list for this sample, walked at most once. */
+    _processGroups() {
+        if (this._groups === null)
+            this._groups = readProcessGroups();
+        return this._groups;
     }
 
     _updatePanel(memory, usedPercent, stall) {
@@ -859,7 +927,7 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _refreshProcessRows() {
-        const groups = readProcessGroups().slice(0, TOP_PROCESS_ROWS);
+        const groups = this._processGroups().slice(0, TOP_PROCESS_ROWS);
 
         this._emptyRow.visible = groups.length === 0;
 
@@ -938,7 +1006,7 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _act(level, memory, usedPercent, stall) {
-        const biggest = readProcessGroups().find(group => !this._isProtected(group.name));
+        const biggest = this._processGroups().find(group => !this._isProtected(group.name));
         const percent = Math.round(usedPercent);
         const vramFull = this._vramIsFull();
         const vramNote = vramFull
