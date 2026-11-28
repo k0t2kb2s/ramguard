@@ -54,6 +54,16 @@ const VRAM_PROBE_INTERVAL = 10 * 1000 * 1000;
 /* Below this much free video memory the driver is certainly spilling. */
 const VRAM_EXHAUSTED = 128 * MIB;
 
+/* Swap this full is worth saying out loud. Swap is what lets the machine run
+ * past the point where RAM alone would have stopped it, so while it has room
+ * pressure shows up as slowness. Once it is gone, the next allocation that
+ * cannot be met has nowhere to go and something gets killed instead. */
+const SWAP_TIGHT_FRACTION = 0.9;
+
+/* How much to ask the kernel to push out of app.slice per request. Small
+ * enough to finish quickly, large enough to be felt. */
+const RECLAIM_BYTES = 512 * MIB;
+
 function readFile(path) {
     try {
         const [ok, contents] = GLib.file_get_contents(path);
@@ -146,6 +156,65 @@ function probeVram(cancellable, onResult) {
             onResult(usable ? {total: total * MIB, free: free * MIB} : null);
         } catch (error) {
             onResult(null);
+        }
+    });
+}
+
+/* Path to a control file of this session's app.slice, where everything started
+ * from the desktop lives. systemd delegates that cgroup to the user, so its
+ * files are writable without root.
+ *
+ * Derived from the shell's own cgroup rather than built from a uid: the shell
+ * sits in session.slice beside app.slice under the same user manager, and that
+ * layout is the thing worth trusting, not a guess at the path. */
+function appSliceControlPath(name) {
+    /* cgroup v2 reports the unified hierarchy on the line beginning "0::". */
+    const match = /^0::(\/\S*)/m.exec(readFile('/proc/self/cgroup') ?? '');
+    if (!match)
+        return null;
+
+    const manager = /^(.*\/user@\d+\.service)\//.exec(match[1]);
+    if (!manager)
+        return null;
+
+    return `/sys/fs/cgroup${manager[1]}/app.slice/${name}`;
+}
+
+/* Asks the kernel to push this many bytes out of app.slice: cold anonymous
+ * pages get compressed into swap, clean file pages are dropped. Unlike
+ * quitting an application this loses no work, which makes it the right first
+ * move when memory is tight but nothing has misbehaved.
+ *
+ * It can only move pages somewhere, though. Once swap is full the anonymous
+ * ones have nowhere to go and only cache can be given back.
+ *
+ * Writing to memory.reclaim blocks until the kernel has finished walking the
+ * cgroup, which can take seconds, so the write happens in a subprocess and
+ * never on the thread that draws the desktop. */
+function requestReclaim(bytes, onDone) {
+    const path = appSliceControlPath('memory.reclaim');
+    if (!path) {
+        onDone(false);
+        return;
+    }
+
+    let process;
+    try {
+        process = Gio.Subprocess.new(
+            ['sh', '-c', `echo ${Math.round(bytes)} > "$1"`, 'sh', path],
+            Gio.SubprocessFlags.STDERR_SILENCE);
+    } catch {
+        onDone(false);
+        return;
+    }
+
+    process.wait_check_async(null, (source, result) => {
+        try {
+            onDone(source.wait_check_finish(result));
+        } catch {
+            /* EAGAIN here means the kernel could not free the full amount,
+             * which is a normal answer under pressure, not a failure to act. */
+            onDone(false);
         }
     });
 }
@@ -271,6 +340,11 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._vramProbe = null;
         this._vramProbedAt = 0;
         this._hasNvidia = GLib.find_program_in_path('nvidia-smi') !== null;
+
+        this._reclaiming = false;
+        /* Without a delegated app.slice there is nothing to reclaim from, so
+         * the button is left out rather than offered and then failing. */
+        this._canReclaim = appSliceControlPath('memory.reclaim') !== null;
 
         this._buildPanelButton();
         this._buildMenu();
@@ -419,6 +493,28 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._swapValue = this._buildFactRow('Swap', facts);
         this._stallValue = this._buildFactRow('Stalled on memory', facts);
         column.add_child(facts);
+
+        /* A machine without a discrete card has nothing to report here, and a
+         * row reading "no NVIDIA card" is noise in a menu about memory. */
+        this._vramValue.get_parent().visible = this._hasNvidia;
+
+        /* Reclaiming costs no work, so it sits above the process list rather
+         * than among the quit buttons: it is the move to try first. */
+        this._reclaimButton = new St.Button({
+            style_class: 'ramguard-reclaim',
+            child: makeLabel('Free memory', 'ramguard-reclaim-label'),
+            can_focus: true,
+            x_expand: true,
+        });
+        this._reclaimButton.child.x_align = Clutter.ActorAlign.CENTER;
+        this._reclaimButton.connect('clicked', () => this._onReclaimClicked());
+        this._reclaimButton.visible = this._canReclaim;
+        column.add_child(this._reclaimButton);
+
+        this._reclaimStatus = makeLabel('', 'ramguard-hint', SECONDARY_OPACITY);
+        this._reclaimStatus.clutter_text.line_wrap = true;
+        this._reclaimStatus.visible = false;
+        column.add_child(this._reclaimStatus);
 
         summary.add_child(column);
         this.menu.addMenuItem(summary);
@@ -651,6 +747,55 @@ class RamGuardIndicator extends PanelMenu.Button {
         return this._vram !== null && this._vram.free <= VRAM_EXHAUSTED;
     }
 
+    _swapIsTight(memory) {
+        return memory.swapTotal > 0 &&
+            memory.swapUsed >= memory.swapTotal * SWAP_TIGHT_FRACTION;
+    }
+
+    /* Reports what the request actually achieved, measured rather than assumed.
+     * Under real pressure the kernel often cannot free the full amount, and a
+     * button that always claimed success would teach the user to ignore it. */
+    _onReclaimClicked() {
+        if (this._reclaiming)
+            return;
+
+        const before = readMemory();
+        this._reclaiming = true;
+        this._reclaimButton.reactive = false;
+        /* Dimmed from here rather than through :insensitive, so the button
+         * cannot end up looking live while the request is still running. */
+        this._reclaimButton.opacity = SECONDARY_OPACITY;
+        this._reclaimButton.child.text = 'Freeing…';
+        this._reclaimStatus.visible = false;
+
+        requestReclaim(RECLAIM_BYTES, () => {
+            this._reclaiming = false;
+            this._reclaimButton.reactive = true;
+            this._reclaimButton.opacity = 255;
+            this._reclaimButton.child.text = 'Free memory';
+
+            const after = readMemory();
+            this._reclaimStatus.visible = true;
+
+            if (!before || !after) {
+                this._reclaimStatus.text = 'Could not read memory to confirm.';
+                return;
+            }
+
+            const freed = after.available - before.available;
+            if (freed >= MIB) {
+                this._reclaimStatus.text = `Freed ${formatSize(freed)} without closing anything.`;
+            } else if (after.swapTotal > 0 && after.swapUsed >= after.swapTotal * SWAP_TIGHT_FRACTION) {
+                this._reclaimStatus.text =
+                    'Nothing to give back: swap is full, so cold pages have nowhere to go.';
+            } else {
+                this._reclaimStatus.text = 'Nothing was cold enough to reclaim.';
+            }
+
+            this._sample(false);
+        });
+    }
+
     _updateMenu(memory, stall) {
         this._usedLabel.text = formatSize(memory.apps);
         this._totalLabel.text = `used of ${formatSize(memory.total)}`;
@@ -667,21 +812,29 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         this._availableValue.text = formatSize(memory.available);
 
-        if (!this._hasNvidia)
-            this._vramValue.text = 'no NVIDIA card';
-        else if (this._vram === null)
-            this._vramValue.text = 'reading…';
-        else
-            this._vramValue.text =
-                `${formatSize(this._vram.total - this._vram.free)} of ${formatSize(this._vram.total)}`;
-        this._vramValue.opacity = this._vramIsFull() ? 255 : SECONDARY_OPACITY;
+        if (this._hasNvidia) {
+            this._vramValue.text = this._vram === null
+                ? 'reading…'
+                : `${formatSize(this._vram.total - this._vram.free)} of ${formatSize(this._vram.total)}`;
+            this._vramValue.opacity = this._vramIsFull() ? 255 : SECONDARY_OPACITY;
+        }
 
         if (memory.swapTotal === 0) {
             this._swapValue.text = 'none';
+            this._swapValue.opacity = SECONDARY_OPACITY;
         } else {
+            /* How full swap is matters more than how well it compresses: a
+             * good ratio is no comfort once there is no room left. */
+            const share = memory.swapUsed / memory.swapTotal;
             const ratio = readZramRatio();
+            const note = share >= 0.995 ? 'full'
+                : share >= SWAP_TIGHT_FRACTION ? 'nearly full'
+                : ratio > 1 ? `${ratio.toFixed(1)}× compressed`
+                : null;
+
             const swap = `${formatSize(memory.swapUsed)} of ${formatSize(memory.swapTotal)}`;
-            this._swapValue.text = ratio > 1 ? `${swap} · ${ratio.toFixed(1)}× compressed` : swap;
+            this._swapValue.text = note ? `${swap} · ${note}` : swap;
+            this._swapValue.opacity = this._swapIsTight(memory) ? 255 : SECONDARY_OPACITY;
         }
 
         this._stallValue.text = `${stall.toFixed(1)}% of the last 10 s`;
@@ -794,11 +947,21 @@ class RamGuardIndicator extends PanelMenu.Button {
               `textures into RAM. Lower texture quality or resolution.`
             : '';
 
+        /* Worth saying because it changes what happens next, not just how bad
+         * things are: while swap has room, pressure arrives as slowness and
+         * can be waited out. Once it is gone the kernel's only remaining move
+         * is to kill something. */
+        const swapNote = this._swapIsTight(memory)
+            ? ` Swap is ${memory.swapUsed >= memory.swapTotal * 0.995 ? 'full' : 'nearly full'}, ` +
+              `so there is nowhere left to put cold pages.`
+            : '';
+
         if (level === Level.WARN) {
             const body = biggest
                 ? `${formatSize(memory.available)} left. ${biggest.name} is holding ${formatSize(biggest.rss)}.`
                 : `${formatSize(memory.available)} left.`;
-            this._notify(`Memory is ${percent}% full`, body + vramNote, MessageTray.Urgency.NORMAL);
+            this._notify(`Memory is ${percent}% full`, body + vramNote + swapNote,
+                MessageTray.Urgency.NORMAL);
             return;
         }
 
@@ -807,7 +970,8 @@ class RamGuardIndicator extends PanelMenu.Button {
             : `Memory is ${percent}% full and ${formatSize(memory.available)} is left.`;
 
         if (!biggest) {
-            this._notify('Out of memory', reason + vramNote, MessageTray.Urgency.CRITICAL);
+            this._notify('Out of memory', reason + vramNote + swapNote,
+                MessageTray.Urgency.CRITICAL);
             return;
         }
 
@@ -826,8 +990,14 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         const notification = this._notify(
             `Memory is ${percent}% full`,
-            `${reason}${vramNote} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
+            `${reason}${vramNote}${swapNote} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
             MessageTray.Urgency.CRITICAL);
+        /* Offered first, and only while it can actually work: reclaiming loses
+         * no work, but with swap full it has nowhere to move anything to and
+         * would be a button that does nothing. */
+        if (this._canReclaim && !this._swapIsTight(memory))
+            notification?.addAction('Free memory', () => requestReclaim(RECLAIM_BYTES, () => {}));
+
         notification?.addAction(`Quit ${biggest.name}`, () => this._terminate(biggest));
     }
 

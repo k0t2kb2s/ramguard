@@ -7,9 +7,13 @@
   padding: 0 4px;
 }
 
+/* Tabular figures throughout: every number here is replaced a few seconds
+ * later, and proportional digits have different widths, so a reading that goes
+ * from 9% to 10% would visibly shuffle its own glyphs. */
 .ramguard-panel-label {
   font-size: 0.85em;
   min-width: 34px;
+  font-feature-settings: "tnum";
 }
 
 .ramguard-panel-meter {
@@ -30,8 +34,12 @@
   background-color: -st-accent-color;
 }
 
+/* The meter carries the warning colour; the label carries weight instead. The
+ * amber that reads well against a dark panel falls to roughly 2:1 against a
+ * light one, and this label is small. The state still arrives twice — the
+ * meter's colour and the label's weight — which is the point. */
 .ramguard-warn .ramguard-panel-label {
-  color: #e5a50a;
+  font-weight: 600;
 }
 
 .ramguard-warn .ramguard-panel-meter-fill {
@@ -66,6 +74,7 @@
   font-size: 1.75em;
   font-weight: 300;
   letter-spacing: -0.02em;
+  font-feature-settings: "tnum";
 }
 
 .ramguard-used-context {
@@ -127,6 +136,10 @@
   font-size: 0.85em;
 }
 
+.ramguard-legend-value {
+  font-feature-settings: "tnum";
+}
+
 /* Menu — facts, processes, controls */
 
 .ramguard-facts {
@@ -137,6 +150,29 @@
 .ramguard-fact-key,
 .ramguard-fact-value {
   font-size: 0.9em;
+}
+
+.ramguard-fact-value,
+.ramguard-process-size {
+  font-feature-settings: "tnum";
+}
+
+/* Full width, because it acts on the whole session rather than on any one row
+ * in the process list below. Same quiet fill as the quit buttons: it is an
+ * action, but not one that needs talking anybody into it. */
+.ramguard-reclaim {
+  border-radius: 6px;
+  padding: 5px 0;
+  background-color: rgba(127, 127, 127, 0.14);
+}
+
+.ramguard-reclaim:hover,
+.ramguard-reclaim:focus {
+  background-color: rgba(127, 127, 127, 0.24);
+}
+
+.ramguard-reclaim-label {
+  font-size: 0.85em;
 }
 
 .ramguard-process {
