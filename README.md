@@ -55,7 +55,7 @@ Neutral below 80%, amber past it, red and bold past 92%.
 | Swap | how much swap is in use, and how full it is |
 | Stalled on memory | `full avg10` from `/proc/pressure/memory` |
 | Free memory | asks the kernel to reclaim, without closing anything |
-| Holding the most | the top five processes, grouped by name |
+| Holding the most | the top five applications, and how much of each is in swap |
 | Memory guard | the guard's switch and its current thresholds |
 
 **`Stalled on memory` is the row worth watching.** It is the share of the last
@@ -69,10 +69,30 @@ matters, because it decides what happens next. While swap has room, memory
 pressure arrives as slowness and can be waited out. Once swap is gone, the
 kernel's only remaining move is to kill something.
 
-**Processes are grouped by name**, so a browser is one row covering all forty
-of its processes rather than forty rows of 200 MiB each. The figure is RSS,
-which overstates browsers because of shared memory, but the question here is
-"who is the heaviest", and for that it is good enough.
+**Applications are grouped the way the kernel accounts for them.** systemd
+gives everything launched from the desktop its own cgroup, so a browser is one
+row covering all forty of its processes, and the figure is that cgroup's
+`memory.current` rather than a sum of RSS. The difference is not cosmetic: RSS
+counts a page shared between forty processes forty times over, which here
+reported 4.96 GiB for a browser that was holding 3.54 GiB. `memory.current` is
+also the figure `MemoryHigh=` acts on, so it is the number the guard is judged
+by.
+
+Each row also reports how much of that application is **already in swap**,
+which is what explains a window that takes a moment to come back after being
+left alone. Nothing else on the desktop shows it per application.
+
+A group is named after the heaviest process inside it rather than after the
+unit that owns it. A terminal's scope is then named after whatever is running
+in it instead of `bash`, and Steam — whose desktop entry launches a shell
+script — is named after Steam.
+
+Quitting an application sends `SIGTERM` to every process in its cgroup, oldest
+first, so it shuts down and saves rather than being cut off. The cgroup
+boundary is what makes that safe to do bluntly: it says exactly which processes
+belong to the application, with no guessing at parent links. The same boundary
+offers `cgroup.kill`, which would end the group in a single write — but that is
+`SIGKILL`, and nothing gets to save first.
 
 ### Free memory
 
@@ -85,13 +105,17 @@ It reports what it actually achieved, measured either side of the request
 rather than assumed — under real pressure the kernel often cannot free the full
 amount, and a button that always claimed success would teach you to ignore it.
 
-Two honest limits:
+With swap full, cold anonymous pages have nowhere to go, so the request asks
+for clean file pages only — `swappiness=0`, which needs Linux 6.13. That is
+less than it can otherwise do but still worth the click, and it is reported in
+the terms that are actually true: dropping cache does not raise `MemAvailable`,
+because reclaimable cache was already counted there. What it raises is
+`MemFree` — room the next allocation can simply have, instead of stalling while
+the kernel stops to find it.
 
-- It can only *move* pages somewhere. Once swap is full, cold anonymous pages
-  have nowhere to go and only cache can be given back. The button says so
-  instead of pretending otherwise.
-- It needs a delegated `app.slice`, which is how systemd user sessions are
-  normally set up. Where there isn't one, the button is not shown at all.
+One limit remains: it needs a delegated `app.slice`, which is how systemd user
+sessions are normally set up. Where there isn't one, the button is not shown at
+all.
 
 ### Video memory
 
@@ -123,8 +147,8 @@ between actions, so a spike from a build starting or a heavy page loading does
 not trigger anything.
 
 Where the notification offers an action, freeing memory is offered ahead of
-quitting anything — but only while swap has room to accept pages. With swap
-full it would be a button that does nothing.
+quitting anything, because it loses no work. With swap full it falls back to
+dropping cache only, which is less than it can otherwise do but not nothing.
 
 **A limit worth understanding:** this is JavaScript inside `gnome-shell`. When
 the system genuinely thrashes, the shell stops getting scheduled and its timers
