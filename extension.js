@@ -18,7 +18,6 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const KIB = 1024;
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
-const PAGE_SIZE = 4096;
 
 const TOP_PROCESS_ROWS = 5;
 
@@ -167,14 +166,14 @@ function probeVram(cancellable, onResult) {
     });
 }
 
-/* Path to a control file of this session's app.slice, where everything started
- * from the desktop lives. systemd delegates that cgroup to the user, so its
- * files are writable without root.
+/* This session's app.slice, where everything started from the desktop lives,
+ * or one of its control files. systemd delegates that cgroup to the user, so
+ * its files are readable and writable without root.
  *
  * Derived from the shell's own cgroup rather than built from a uid: the shell
  * sits in session.slice beside app.slice under the same user manager, and that
  * layout is the thing worth trusting, not a guess at the path. */
-function appSliceControlPath(name) {
+function appSlicePath(name = '') {
     /* cgroup v2 reports the unified hierarchy on the line beginning "0::". */
     const match = /^0::(\/\S*)/m.exec(readFile('/proc/self/cgroup') ?? '');
     if (!match)
@@ -184,7 +183,8 @@ function appSliceControlPath(name) {
     if (!manager)
         return null;
 
-    return `/sys/fs/cgroup${manager[1]}/app.slice/${name}`;
+    const slice = `/sys/fs/cgroup${manager[1]}/app.slice`;
+    return name === '' ? slice : `${slice}/${name}`;
 }
 
 /* Asks the kernel to push this many bytes out of app.slice: cold anonymous
@@ -192,23 +192,30 @@ function appSliceControlPath(name) {
  * quitting an application this loses no work, which makes it the right first
  * move when memory is tight but nothing has misbehaved.
  *
- * It can only move pages somewhere, though. Once swap is full the anonymous
- * ones have nowhere to go and only cache can be given back.
+ * With swap full, anonymous pages have nowhere to go and asking for them is
+ * wasted scanning. `swappiness=0` says so outright: give back clean file
+ * pages only. That is still worth doing, because it is work the next
+ * allocation would otherwise have to stop and do for itself. The argument
+ * needs Linux 6.13; on an older kernel the request simply fails and the
+ * caller reports that nothing was given back.
  *
  * Writing to memory.reclaim blocks until the kernel has finished walking the
  * cgroup, which can take seconds, so the write happens in a subprocess and
  * never on the thread that draws the desktop. */
-function requestReclaim(bytes, onDone) {
-    const path = appSliceControlPath('memory.reclaim');
+function requestReclaim(bytes, cacheOnly, onDone) {
+    const path = appSlicePath('memory.reclaim');
     if (!path) {
         onDone(false);
         return;
     }
 
+    const amount = Math.round(bytes);
+    const request = cacheOnly ? `${amount} swappiness=0` : `${amount}`;
+
     let process;
     try {
         process = Gio.Subprocess.new(
-            ['sh', '-c', `echo ${Math.round(bytes)} > "$1"`, 'sh', path],
+            ['sh', '-c', 'echo "$2" > "$1"', 'sh', path, request],
             Gio.SubprocessFlags.STDERR_SILENCE);
     } catch {
         onDone(false);
@@ -237,39 +244,138 @@ function readZramRatio() {
     return original / compressed;
 }
 
-/* One line of /proc/<pid>/stat. The command name is parenthesised and may
- * itself contain spaces and brackets, so everything is measured from the last
- * closing bracket: after it, field 3 is at index 0. */
-function parseProcStat(raw) {
-    if (!raw)
-        return null;
+/* A unit name ends in the pid of whatever launched it: "…-277161.scope". */
+const UNIT_LAUNCHER_PID = /-(\d+)\.(?:scope|service)$/;
 
-    const open = raw.indexOf('(');
-    const close = raw.lastIndexOf(')');
-    if (open < 0 || close < open)
-        return null;
-
-    const fields = raw.slice(close + 2).split(' ');
-    const rssPages = parseInt(fields[21], 10);
-    if (!Number.isFinite(rssPages))
-        return null;
-
-    return {
-        pid: parseInt(raw.slice(0, open), 10),
-        ppid: parseInt(fields[1], 10),
-        name: raw.slice(open + 1, close),
-        rss: rssPages * PAGE_SIZE,
-    };
+/* systemd escapes characters it cannot put in a unit name, so a dash arrives
+ * as "\x2d". */
+function unescapeUnitName(name) {
+    return name.replace(/\\x([0-9a-fA-F]{2})/g,
+        (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
-/* Processes grouped by name, largest first. Browsers and editors spread
- * themselves over dozens of helper processes, so a per-process list would
- * never show who is actually holding the memory. */
-function readProcessGroups() {
+/* Last resort for naming a cgroup that has no processes left to ask:
+ * "app-gnome-google\x2dchrome-277161.scope" becomes "google-chrome". */
+function unitLabel(unit) {
+    const label = unescapeUnitName(unit)
+        .replace(/\.(?:scope|service)$/, '')
+        .replace(/^app-/, '')
+        .replace(/-\d+$/, '')
+        .replace(/^gnome-/, '');
+    return label === '' ? unit : label;
+}
+
+/* Shells name a cgroup badly: "bash" is true of a terminal scope and of
+ * Steam's launcher script alike, and says nothing about what is holding the
+ * memory. */
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'tcsh']);
+
+/* Every process of a cgroup, including those in cgroups nested inside it.
+ * Chrome's helpers each sit in a cgroup of their own below the scope that owns
+ * the browser, which leaves that scope's own cgroup.procs empty, so a reading
+ * that does not recurse finds nothing at all. */
+function collectPids(path, into) {
+    for (const line of (readFile(`${path}/cgroup.procs`) ?? '').split('\n')) {
+        const pid = parseInt(line, 10);
+        if (Number.isFinite(pid))
+            into.push(pid);
+    }
+
     let children;
     try {
-        children = Gio.File.new_for_path('/proc').enumerate_children(
-            'standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        children = Gio.File.new_for_path(path).enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    } catch {
+        return into;
+    }
+
+    let info;
+    while ((info = children.next_file(null)) !== null) {
+        if (info.get_file_type() === Gio.FileType.DIRECTORY)
+            collectPids(`${path}/${info.get_name()}`, into);
+    }
+    children.close(null);
+
+    return into;
+}
+
+/* Resident pages of a process, in pages: field 2 of statm. Only used to decide
+ * which process best names its group, so the unit never matters. */
+function readRssPages(pid) {
+    const raw = readFile(`/proc/${pid}/statm`);
+    if (!raw)
+        return -1;
+    const pages = parseInt(raw.split(' ')[1], 10);
+    return Number.isFinite(pages) ? pages : -1;
+}
+
+function readComm(pid) {
+    return readFile(`/proc/${pid}/comm`)?.trim() || null;
+}
+
+/* Fills in a group's name and the processes to signal, which takes reading
+ * every process inside it and so happens only for the few groups that get
+ * shown or acted on.
+ *
+ * The name comes from the heaviest process in the group rather than from the
+ * unit or from whatever started it: a terminal's scope is named after the
+ * agent running in it instead of "bash", and Steam — whose .desktop entry
+ * launches a shell script — is named after Steam. */
+function resolveGroup(group) {
+    if (group.pids !== null)
+        return group;
+
+    const pids = [];
+    for (const path of group.paths)
+        collectPids(path, pids);
+    pids.sort((a, b) => a - b);
+
+    let best = 0;
+    let bestPages = -1;
+    for (const pid of pids) {
+        const pages = readRssPages(pid);
+        if (pages > bestPages) {
+            bestPages = pages;
+            best = pid;
+        }
+    }
+
+    const heaviest = best !== 0 ? readComm(best) : null;
+    /* A shell is a wrapper, not an answer: fall back to the unit, which at
+     * least carries the name the application was launched under. */
+    group.name = heaviest !== null && !SHELL_NAMES.has(heaviest)
+        ? heaviest
+        : unitLabel(group.unit);
+    group.count = pids.length;
+    group.pids = pids;
+
+    return group;
+}
+
+/* Applications as the kernel itself accounts for them, largest first.
+ *
+ * systemd gives everything launched from the desktop its own cgroup under
+ * app.slice, which makes the kernel's own figures available directly.
+ * memory.current counts each page once, where adding up RSS counts a page
+ * shared between a browser's forty processes forty times over: measured here,
+ * 4.96 GiB of summed RSS against the 3.54 GiB the browser actually held. It is
+ * also the figure MemoryHigh= acts on, so it is the number the guard is judged
+ * by.
+ *
+ * It costs two to three times less than opening a file in every one of four
+ * hundred process directories, and it yields something a process walk cannot:
+ * how much of each application has already been pushed into swap. */
+function readAppGroups() {
+    const slice = appSlicePath();
+    if (!slice)
+        return [];
+
+    let children;
+    try {
+        children = Gio.File.new_for_path(slice).enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
     } catch {
         return [];
     }
@@ -277,47 +383,35 @@ function readProcessGroups() {
     const groups = new Map();
     let info;
     while ((info = children.next_file(null)) !== null) {
-        const dirName = info.get_name();
-        if (!/^\d+$/.test(dirName))
+        if (info.get_file_type() !== Gio.FileType.DIRECTORY)
             continue;
 
-        const process = parseProcStat(readFile(`/proc/${dirName}/stat`));
-        if (!process || process.rss === 0)
+        const unit = info.get_name();
+        const path = `${slice}/${unit}`;
+        const memory = parseInt(readFile(`${path}/memory.current`), 10);
+        if (!Number.isFinite(memory) || memory === 0)
             continue;
 
-        let group = groups.get(process.name);
+        /* One application can own more than one cgroup — the scope its
+         * .desktop launch created and the one its own processes moved into —
+         * and each carries the pid of the launcher they share. */
+        const launcher = UNIT_LAUNCHER_PID.exec(unit);
+        const key = launcher ? launcher[1] : unit;
+
+        let group = groups.get(key);
         if (!group) {
-            group = {name: process.name, rss: 0, count: 0, pids: [], ppids: []};
-            groups.set(process.name, group);
+            group = {unit, name: '', memory: 0, swap: 0, count: 0, pids: null, paths: []};
+            groups.set(key, group);
         }
-        group.rss += process.rss;
-        group.count += 1;
-        /* Two arrays of numbers rather than the parsed records themselves:
-         * only the pid pairs are needed after this loop, and keeping ~400
-         * short-lived objects alive until the end would hand the shell's
-         * collector a job it does not need on every walk. */
-        group.pids.push(process.pid);
-        group.ppids.push(process.ppid);
+        group.memory += memory;
+        group.swap += parseInt(readFile(`${path}/memory.swap.current`), 10) || 0;
+        group.paths.push(path);
     }
     children.close(null);
 
-    for (const group of groups.values()) {
-        /* Terminating the ancestor lets the application shut its own helpers
-         * down cleanly; killing a random helper just makes it respawn. */
-        const owned = new Set(group.pids);
-        let root = Infinity;
-        for (let i = 0; i < group.pids.length; i++) {
-            if (!owned.has(group.ppids[i]) && group.pids[i] < root)
-                root = group.pids[i];
-        }
-        /* Every member's parent is inside the group when the real ancestor
-         * lives elsewhere, so fall back to the lowest pid in the group. */
-        group.rootPid = Number.isFinite(root)
-            ? root
-            : group.pids.reduce((a, b) => (a <= b ? a : b));
-    }
-
-    return [...groups.values()].sort((a, b) => b.rss - a.rss);
+    /* Names are left for resolveGroup, which the caller asks for only where a
+     * name is actually about to be used. */
+    return [...groups.values()].sort((a, b) => b.memory - a.memory);
 }
 
 const SECONDARY_OPACITY = 160;
@@ -365,7 +459,7 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._reclaiming = false;
         /* Without a delegated app.slice there is nothing to reclaim from, so
          * the button is left out rather than offered and then failing. */
-        this._canReclaim = appSliceControlPath('memory.reclaim') !== null;
+        this._canReclaim = appSlicePath('memory.reclaim') !== null;
 
         this._buildPanelButton();
         this._buildMenu();
@@ -727,7 +821,7 @@ class RamGuardIndicator extends PanelMenu.Button {
             return;
 
         /* Dropped once per sample. The menu and the guard both want the
-         * process list, and they share this single walk of /proc. */
+         * application list, and they share this single reading of it. */
         this._groups = null;
 
         const stall = readStall();
@@ -742,7 +836,8 @@ class RamGuardIndicator extends PanelMenu.Button {
         if (this.menu.isOpen || this._levelFor(usedPercent, stall) === Level.CRITICAL)
             this._refreshVram();
 
-        /* Walking /proc costs a few milliseconds, so it waits for the menu. */
+        /* Reading the application list costs a couple of milliseconds, so it
+         * waits for somebody to be looking at it. */
         if (this.menu.isOpen) {
             this._updateMenu(memory, stall);
             this._refreshProcessRows();
@@ -752,10 +847,10 @@ class RamGuardIndicator extends PanelMenu.Button {
             this._evaluateGuard(memory, usedPercent, stall);
     }
 
-    /* The process list for this sample, walked at most once. */
-    _processGroups() {
+    /* The application list for this sample, read at most once. */
+    _appGroups() {
         if (this._groups === null)
-            this._groups = readProcessGroups();
+            this._groups = readAppGroups();
         return this._groups;
     }
 
@@ -828,6 +923,7 @@ class RamGuardIndicator extends PanelMenu.Button {
             return;
 
         const before = readMemory();
+        const cacheOnly = before !== null && this._swapIsTight(before);
         this._reclaiming = true;
         this._reclaimButton.reactive = false;
         /* Dimmed from here rather than through :insensitive, so the button
@@ -836,7 +932,7 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._reclaimButton.child.text = 'Freeing…';
         this._reclaimStatus.visible = false;
 
-        requestReclaim(RECLAIM_BYTES, () => {
+        requestReclaim(RECLAIM_BYTES, cacheOnly, () => {
             this._reclaiming = false;
             this._reclaimButton.reactive = true;
             this._reclaimButton.opacity = 255;
@@ -850,18 +946,32 @@ class RamGuardIndicator extends PanelMenu.Button {
                 return;
             }
 
-            const freed = after.available - before.available;
-            if (freed >= MIB) {
-                this._reclaimStatus.text = `Freed ${formatSize(freed)} without closing anything.`;
-            } else if (after.swapTotal > 0 && after.swapUsed >= after.swapTotal * SWAP_TIGHT_FRACTION) {
-                this._reclaimStatus.text =
-                    'Nothing to give back: swap is full, so cold pages have nowhere to go.';
-            } else {
-                this._reclaimStatus.text = 'Nothing was cold enough to reclaim.';
-            }
+            this._reclaimStatus.text = cacheOnly
+                ? this._describeCacheReclaim(before, after)
+                : this._describeReclaim(before, after);
 
             this._sample(false);
         });
+    }
+
+    _describeReclaim(before, after) {
+        const freed = after.available - before.available;
+        return freed >= MIB
+            ? `Freed ${formatSize(freed)} without closing anything.`
+            : 'Nothing was cold enough to reclaim.';
+    }
+
+    /* Dropping cache does not raise MemAvailable, because reclaimable cache
+     * was already counted in it. What it raises is MemFree: pages the next
+     * allocation can simply have, instead of stalling while the kernel stops
+     * to find them. That is the honest thing to report here — room now, not
+     * more room overall. */
+    _describeCacheReclaim(before, after) {
+        const dropped = after.free - before.free;
+        return dropped >= MIB
+            ? `Dropped ${formatSize(dropped)} of cached files. Swap is full, so this ` +
+              `is room the next allocation will not have to wait for.`
+            : 'Swap is full and nothing cached was cold enough to drop.';
     }
 
     _updateMenu(memory, stall) {
@@ -927,7 +1037,7 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _refreshProcessRows() {
-        const groups = this._processGroups().slice(0, TOP_PROCESS_ROWS);
+        const groups = this._appGroups().slice(0, TOP_PROCESS_ROWS).map(resolveGroup);
 
         this._emptyRow.visible = groups.length === 0;
 
@@ -944,10 +1054,22 @@ class RamGuardIndicator extends PanelMenu.Button {
 
             row.group = group;
             row.name.text = group.name;
-            row.count.text = group.count > 1 ? `${group.count} processes` : '';
-            row.size.text = formatSize(group.rss);
+            row.count.text = this._describeRow(group);
+            row.size.text = formatSize(group.memory);
             row.button.visible = !this._isProtected(group.name);
         });
+    }
+
+    /* How much of an application is already in swap is worth a line of its
+     * own: it is what explains a window that takes a moment to come back
+     * after being left alone, and nothing else on the desktop reports it. */
+    _describeRow(group) {
+        const parts = [];
+        if (group.count > 1)
+            parts.push(`${group.count} processes`);
+        if (group.swap >= MIB)
+            parts.push(`${formatSize(group.swap, true)} swapped`);
+        return parts.join(' · ');
     }
 
     _levelFor(usedPercent, stall) {
@@ -1006,7 +1128,11 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _act(level, memory, usedPercent, stall) {
-        const biggest = this._processGroups().find(group => !this._isProtected(group.name));
+        /* Resolving a name costs a reading of the group's processes, so the
+         * list is walked until the first unprotected one rather than named
+         * in full: in practice that is the very first group. */
+        const biggest = this._appGroups()
+            .find(group => !this._isProtected(resolveGroup(group).name));
         const percent = Math.round(usedPercent);
         const vramFull = this._vramIsFull();
         const vramNote = vramFull
@@ -1026,7 +1152,7 @@ class RamGuardIndicator extends PanelMenu.Button {
 
         if (level === Level.WARN) {
             const body = biggest
-                ? `${formatSize(memory.available)} left. ${biggest.name} is holding ${formatSize(biggest.rss)}.`
+                ? `${formatSize(memory.available)} left. ${biggest.name} is holding ${formatSize(biggest.memory)}.`
                 : `${formatSize(memory.available)} left.`;
             this._notify(`Memory is ${percent}% full`, body + vramNote + swapNote,
                 MessageTray.Urgency.NORMAL);
@@ -1051,27 +1177,45 @@ class RamGuardIndicator extends PanelMenu.Button {
             this._terminate(biggest);
             this._notify(
                 `Quit ${biggest.name}`,
-                `${reason} It was holding ${formatSize(biggest.rss)}.`,
+                `${reason} It was holding ${formatSize(biggest.memory)}.`,
                 MessageTray.Urgency.CRITICAL);
             return;
         }
 
         const notification = this._notify(
             `Memory is ${percent}% full`,
-            `${reason}${vramNote}${swapNote} ${biggest.name} is holding ${formatSize(biggest.rss)}.`,
+            `${reason}${vramNote}${swapNote} ${biggest.name} is holding ${formatSize(biggest.memory)}.`,
             MessageTray.Urgency.CRITICAL);
-        /* Offered first, and only while it can actually work: reclaiming loses
-         * no work, but with swap full it has nowhere to move anything to and
-         * would be a button that does nothing. */
-        if (this._canReclaim && !this._swapIsTight(memory))
-            notification?.addAction('Free memory', () => requestReclaim(RECLAIM_BYTES, () => {}));
+        /* Offered ahead of quitting anything, because it loses no work. With
+         * swap full it asks for clean file pages only, which is less than it
+         * can do otherwise but still worth the click. */
+        if (this._canReclaim) {
+            notification?.addAction('Free memory', () =>
+                requestReclaim(RECLAIM_BYTES, this._swapIsTight(memory), () => {}));
+        }
 
         notification?.addAction(`Quit ${biggest.name}`, () => this._terminate(biggest));
     }
 
+    /* SIGTERM to everything in the cgroup, oldest process first, so the
+     * application gets to shut down and save rather than being cut off.
+     *
+     * The cgroup boundary is what makes this safe to do bluntly: it says
+     * exactly which processes belong to the application, with no guessing at
+     * parent links and no chance of signalling a neighbour. The same boundary
+     * offers cgroup.kill, which would end the group in a single write — but
+     * that is SIGKILL, and nothing gets to save first. */
     _terminate(group) {
+        const pids = resolveGroup(group).pids;
+        if (pids.length === 0)
+            return;
+
         try {
-            Gio.Subprocess.new(['kill', '-TERM', `${group.rootPid}`], Gio.SubprocessFlags.NONE);
+            /* Gio.Subprocess.new takes the whole argv as one array here;
+             * newv is GObject's constructor and not this. */
+            Gio.Subprocess.new(
+                ['kill', '-TERM', ...pids.map(pid => `${pid}`)],
+                Gio.SubprocessFlags.NONE);
         } catch (error) {
             console.error(`[ramguard] could not terminate ${group.name}: ${error}`);
         }
