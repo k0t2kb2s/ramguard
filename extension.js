@@ -70,12 +70,16 @@ const SWAP_TIGHT_FRACTION = 0.9;
  * enough to finish quickly, large enough to be felt. */
 const RECLAIM_BYTES = 512 * MIB;
 
+/* One decoder for the whole module: these readings run in the hundreds, and a
+ * fresh TextDecoder for each of them is pure overhead. */
+const decoder = new TextDecoder();
+
 function readFile(path) {
     try {
         const [ok, contents] = GLib.file_get_contents(path);
         if (!ok)
             return null;
-        return new TextDecoder().decode(contents);
+        return decoder.decode(contents);
     } catch {
         return null;
     }
@@ -281,21 +285,23 @@ function collectPids(path, into) {
             into.push(pid);
     }
 
-    let children;
+    /* GLib.Dir rather than Gio's enumerator: this walk is the expensive part
+     * of reading a browser, and Gio builds a GFileInfo for every control file
+     * it passes on the way. */
+    let dir;
     try {
-        children = Gio.File.new_for_path(path).enumerate_children(
-            'standard::name,standard::type',
-            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        dir = GLib.Dir.open(path, 0);
     } catch {
         return into;
     }
 
-    let info;
-    while ((info = children.next_file(null)) !== null) {
-        if (info.get_file_type() === Gio.FileType.DIRECTORY)
-            collectPids(`${path}/${info.get_name()}`, into);
+    let name;
+    while ((name = dir.read_name()) !== null) {
+        const child = `${path}/${name}`;
+        if (GLib.file_test(child, GLib.FileTest.IS_DIR))
+            collectPids(child, into);
     }
-    children.close(null);
+    dir.close();
 
     return into;
 }
@@ -314,25 +320,13 @@ function readComm(pid) {
     return readFile(`/proc/${pid}/comm`)?.trim() || null;
 }
 
-/* Fills in a group's name and the processes to signal, which takes reading
- * every process inside it and so happens only for the few groups that get
- * shown or acted on.
- *
- * The name comes from the heaviest process in the group rather than from the
- * unit or from whatever started it: a terminal's scope is named after the
- * agent running in it instead of "bash", and Steam — whose .desktop entry
- * launches a shell script — is named after Steam. */
-function resolveGroup(group) {
-    if (group.pids !== null)
-        return group;
-
-    const pids = [];
-    for (const path of group.paths)
-        collectPids(path, pids);
-    pids.sort((a, b) => a - b);
-
+/* The heaviest process names a group best, but finding it means reading every
+ * process in it. Returns null when the answer would be a shell, which names
+ * nothing useful. */
+function heaviestName(pids) {
     let best = 0;
     let bestPages = -1;
+
     for (const pid of pids) {
         const pages = readRssPages(pid);
         if (pages > bestPages) {
@@ -341,14 +335,63 @@ function resolveGroup(group) {
         }
     }
 
-    const heaviest = best !== 0 ? readComm(best) : null;
-    /* A shell is a wrapper, not an answer: fall back to the unit, which at
-     * least carries the name the application was launched under. */
-    group.name = heaviest !== null && !SHELL_NAMES.has(heaviest)
-        ? heaviest
-        : unitLabel(group.unit);
-    group.count = pids.length;
+    const name = best !== 0 ? readComm(best) : null;
+    return name !== null && !SHELL_NAMES.has(name) ? name : null;
+}
+
+/* The unit name ends in the pid of whatever launched the application, and for
+ * anything started from a .desktop file that process is the application
+ * itself. Two small reads then settle the name, which matters because the
+ * alternative walks every cgroup the application nests inside its own.
+ *
+ * The pid is checked against the cgroup it should be in before it is trusted:
+ * pids get reused, and a launcher that exited long ago could otherwise lend
+ * its number to something unrelated. */
+function launcherName(group) {
+    if (group.launcherPid === 0)
+        return null;
+
+    const cgroup = readFile(`/proc/${group.launcherPid}/cgroup`);
+    if (cgroup === null || !group.units.some(unit => cgroup.includes(unit)))
+        return null;
+
+    const name = readComm(group.launcherPid);
+    return name !== null && !SHELL_NAMES.has(name) ? name : null;
+}
+
+/* What to call a group. Cheap in the ordinary case, and the guard needs
+ * nothing else — it picks a target by name and then acts on it. */
+function resolveName(group) {
+    if (group.name !== '')
+        return group;
+
+    const launched = launcherName(group);
+    if (launched !== null) {
+        group.name = launched;
+        return group;
+    }
+
+    /* Launched by a wrapper script, or by nothing with a name — the processes
+     * themselves have to be read after all. */
+    return resolveDetail(group);
+}
+
+/* How many processes a group holds and which ones to signal. Separate from the
+ * name because naming usually needs none of it, and this is the part that
+ * costs: a browser nests thirty-odd cgroups inside its own scope. */
+function resolveDetail(group) {
+    if (group.pids !== null)
+        return group;
+
+    const pids = [];
+    for (const path of group.paths)
+        collectPids(path, pids);
+    pids.sort((a, b) => a - b);
+
     group.pids = pids;
+    group.count = pids.length;
+    if (group.name === '')
+        group.name = heaviestName(pids) ?? unitLabel(group.unit);
 
     return group;
 }
@@ -363,9 +406,13 @@ function resolveGroup(group) {
  * also the figure MemoryHigh= acts on, so it is the number the guard is judged
  * by.
  *
- * It costs two to three times less than opening a file in every one of four
- * hundred process directories, and it yields something a process walk cannot:
- * how much of each application has already been pushed into swap. */
+ * The guard's reading costs about a millisecond against ten for opening a file
+ * in every one of four hundred process directories, because it needs only the
+ * figures and one name. A reading for the menu is barely cheaper than the old
+ * walk — the process counts it shows mean visiting the thirty-odd cgroups a
+ * browser nests inside its own — but it is paid only while the menu is open,
+ * and it buys figures that are right. It also yields something a process walk
+ * cannot: how much of each application has already been pushed into swap. */
 function readAppGroups() {
     const slice = appSlicePath();
     if (!slice)
@@ -400,17 +447,28 @@ function readAppGroups() {
 
         let group = groups.get(key);
         if (!group) {
-            group = {unit, name: '', memory: 0, swap: 0, count: 0, pids: null, paths: []};
+            group = {
+                unit,
+                units: [],
+                launcherPid: launcher ? parseInt(launcher[1], 10) : 0,
+                name: '',
+                memory: 0,
+                swap: 0,
+                count: 0,
+                pids: null,
+                paths: [],
+            };
             groups.set(key, group);
         }
         group.memory += memory;
         group.swap += parseInt(readFile(`${path}/memory.swap.current`), 10) || 0;
         group.paths.push(path);
+        group.units.push(unit);
     }
     children.close(null);
 
-    /* Names are left for resolveGroup, which the caller asks for only where a
-     * name is actually about to be used. */
+    /* Names and process lists are left to resolveName and resolveDetail, which
+     * the caller asks for only where one is actually about to be used. */
     return [...groups.values()].sort((a, b) => b.memory - a.memory);
 }
 
@@ -836,8 +894,8 @@ class RamGuardIndicator extends PanelMenu.Button {
         if (this.menu.isOpen || this._levelFor(usedPercent, stall) === Level.CRITICAL)
             this._refreshVram();
 
-        /* Reading the application list costs a couple of milliseconds, so it
-         * waits for somebody to be looking at it. */
+        /* The rows cost several milliseconds, since a process count means
+         * walking a browser's nested cgroups, so they wait for the menu. */
         if (this.menu.isOpen) {
             this._updateMenu(memory, stall);
             this._refreshProcessRows();
@@ -1037,7 +1095,9 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _refreshProcessRows() {
-        const groups = this._appGroups().slice(0, TOP_PROCESS_ROWS).map(resolveGroup);
+        /* Rows show a process count, which needs the group's processes read;
+         * the guard below settles for a name and does not. */
+        const groups = this._appGroups().slice(0, TOP_PROCESS_ROWS).map(resolveDetail);
 
         this._emptyRow.visible = groups.length === 0;
 
@@ -1128,11 +1188,10 @@ class RamGuardIndicator extends PanelMenu.Button {
     }
 
     _act(level, memory, usedPercent, stall) {
-        /* Resolving a name costs a reading of the group's processes, so the
-         * list is walked until the first unprotected one rather than named
-         * in full: in practice that is the very first group. */
+        /* Named one at a time until the first unprotected group, rather than
+         * all at once: in practice that is the very first one. */
         const biggest = this._appGroups()
-            .find(group => !this._isProtected(resolveGroup(group).name));
+            .find(group => !this._isProtected(resolveName(group).name));
         const percent = Math.round(usedPercent);
         const vramFull = this._vramIsFull();
         const vramNote = vramFull
@@ -1206,7 +1265,7 @@ class RamGuardIndicator extends PanelMenu.Button {
      * offers cgroup.kill, which would end the group in a single write — but
      * that is SIGKILL, and nothing gets to save first. */
     _terminate(group) {
-        const pids = resolveGroup(group).pids;
+        const pids = resolveDetail(group).pids;
         if (pids.length === 0)
             return;
 
