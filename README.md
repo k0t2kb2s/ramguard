@@ -150,6 +150,23 @@ Where the notification offers an action, freeing memory is offered ahead of
 quitting anything, because it loses no work. With swap full it falls back to
 dropping cache only, which is less than it can otherwise do but not nothing.
 
+**The kernel does the waiting.** Rather than only asking every few seconds,
+the extension arms a pressure trigger on `app.slice` and lets the kernel raise
+it once stalls pass the level the guard acts on. The reading then happens at
+once instead of up to an interval later, and a quiet machine costs nothing at
+all. Two bounds are worth knowing before touching this:
+
+- **Only the cgroup file works unprivileged.** A trigger written to
+  `/proc/pressure/memory` needs `CAP_SYS_RESOURCE` and is refused otherwise,
+  whatever the parameters.
+- **The window must be at least two seconds.** 500 ms and 1 s are rejected
+  outright; 2, 4, 6, 8 and 10 s are accepted. The threshold inside that window
+  can be as small as 50 ms.
+
+The event takes a reading but does not cast a vote: the guard still waits for a
+level to hold across two samples, and letting an out-of-band event stand in for
+one of them would undo the spike filter.
+
 **A limit worth understanding:** this is JavaScript inside `gnome-shell`. When
 the system genuinely thrashes, the shell stops getting scheduled and its timers
 do not fire. So treat this as eyes and an early reaction — the real backstop is
@@ -193,7 +210,8 @@ or critical level, or an open menu. With memory unremarkable and the menu shut,
 sampling slows to a multiple of it. A tick costs about 0.02 ms, so the work was
 never the issue; waking the CPU out of a deep idle state to do it costs more
 than the work does, and on a laptop that difference is battery. Pressure and an
-open menu both restore the configured cadence immediately.
+open menu both restore the configured cadence immediately, and a stall does not
+wait for the next sample at all — the kernel raises it.
 
 ---
 

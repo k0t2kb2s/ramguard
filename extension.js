@@ -5,6 +5,7 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GLibUnix from 'gi://GLibUnix';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 
@@ -41,6 +42,20 @@ const ACTION_COOLDOWN = 60 * 1000 * 1000;
  * on a laptop that difference is battery rather than throughput. Pressure and
  * an open menu both restore the configured cadence immediately. */
 const IDLE_INTERVAL_FACTOR = 3;
+
+/* The kernel can say when app.slice starts stalling on memory, rather than
+ * being asked every few seconds. Two bounds were found by trying them:
+ *
+ *   - only the cgroup file works unprivileged. A trigger written to
+ *     /proc/pressure/memory needs CAP_SYS_RESOURCE and is refused otherwise.
+ *   - the window must be at least two seconds. 500 ms and 1 s are rejected
+ *     outright, while 2/4/6/8/10 s are accepted.
+ *
+ * Two seconds is therefore both the floor and what we want: it beats the idle
+ * sampling cadence, and until something happens it costs nothing at all. The
+ * threshold inside that window follows the stall level the guard acts on, so
+ * the kernel raises this exactly when there is a decision to make. */
+const PSI_WINDOW_US = 2 * 1000 * 1000;
 
 /* A primed "Confirm" button falls back to "Quit" if it is left alone. */
 const CONFIRM_TIMEOUT_MS = 4000;
@@ -514,6 +529,9 @@ class RamGuardIndicator extends PanelMenu.Button {
         this._vramProbedAt = 0;
         this._hasNvidia = GLib.find_program_in_path('nvidia-smi') !== null;
 
+        this._psiStream = null;
+        this._psiWatchId = 0;
+
         this._reclaiming = false;
         /* Without a delegated app.slice there is nothing to reclaim from, so
          * the button is left out rather than offered and then failing. */
@@ -530,6 +548,9 @@ class RamGuardIndicator extends PanelMenu.Button {
                 this._resetGuardState();
                 this._guardSwitch.setToggleState(this._settings.get_boolean('guard-enabled'));
             },
+            /* The trigger is armed at the level the guard acts on, so it has
+             * to be rewritten whenever that level changes. */
+            'changed::stall-threshold', () => this._watchPressure(),
             this);
 
         /* Opening the menu takes a fresh sample, so it never shows the reading
@@ -554,6 +575,7 @@ class RamGuardIndicator extends PanelMenu.Button {
     start() {
         this._tick();
         this._startTicking();
+        this._watchPressure();
     }
 
     /* Panel: the number carries the reading, the hairline underneath carries
@@ -853,6 +875,75 @@ class RamGuardIndicator extends PanelMenu.Button {
             this._startTicking();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    /* Arms a pressure trigger on app.slice and lets the kernel raise it, in
+     * place of asking repeatedly about the one thing worth hearing promptly.
+     *
+     * A failure here is not worth reporting: an older kernel refuses the
+     * trigger, and without it the timer samples exactly as it did before.
+     *
+     * The trigger belongs to the file descriptor it was written to and is
+     * dropped when that closes, so the stream is kept for as long as the watch
+     * is wanted rather than left to the collector. */
+    _watchPressure() {
+        this._stopWatchingPressure();
+
+        const path = appSlicePath('memory.pressure');
+        if (!path)
+            return;
+
+        const percent = Math.min(Math.max(this._settings.get_int('stall-threshold'), 1), 100);
+        const stallUs = Math.round(PSI_WINDOW_US * percent / 100);
+
+        let stream;
+        try {
+            stream = Gio.File.new_for_path(path).open_readwrite(null);
+            const fd = stream.get_input_stream().get_fd();
+            stream.get_output_stream().write(
+                new TextEncoder().encode(`full ${stallUs} ${PSI_WINDOW_US}`), null);
+
+            this._psiWatchId = GLibUnix.fd_add_full(
+                GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.PRI, () => {
+                    this._onPressure();
+                    return GLib.SOURCE_CONTINUE;
+                });
+            this._psiStream = stream;
+        } catch {
+            try {
+                stream?.close(null);
+            } catch {
+                /* Nothing left to do about it. */
+            }
+        }
+    }
+
+    /* The kernel says the desktop is stalling. Takes the reading that the timer
+     * would otherwise have got to seconds later, and leaves the decision to the
+     * timer: the guard waits for a level to hold across two samples, and
+     * letting an out-of-band event stand in for one of them would undo that.
+     *
+     * The reading itself is what escalates — a stall sets the panel level, and
+     * the cadence follows the level as it always has. */
+    _onPressure() {
+        this._sample(false);
+        this._retimeIfNeeded();
+    }
+
+    _stopWatchingPressure() {
+        if (this._psiWatchId !== 0) {
+            GLib.source_remove(this._psiWatchId);
+            this._psiWatchId = 0;
+        }
+
+        if (this._psiStream !== null) {
+            try {
+                this._psiStream.close(null);
+            } catch {
+                /* Closing a file we only ever polled; nothing to recover. */
+            }
+            this._psiStream = null;
+        }
     }
 
     /* For cadence changes that happen outside a tick, where removing the
@@ -1304,6 +1395,7 @@ class RamGuardIndicator extends PanelMenu.Button {
 
     destroy() {
         this._stopTicking();
+        this._stopWatchingPressure();
         this._vramProbe?.cancel();
         this._vramProbe = null;
         this._disarmAllRows();
